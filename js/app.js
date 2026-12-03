@@ -3,8 +3,8 @@
 
 // ===== 版本号 =====
 // 每次发布修改版本号，App 启动时显示在顶栏，点击可查看 CHANGELOG
-const APP_VERSION = '3.30.3';
-const APP_VERSION_DATE = '2026-11-25';
+const APP_VERSION = '3.31.0';
+const APP_VERSION_DATE = '2026-12-03';
 // 暴露版本到全局：启动诊断横幅据此判断新包是否真的加载到了最新代码
 window.__qbVersion = APP_VERSION;
 
@@ -14,6 +14,13 @@ const ROLLOVER_PENDING_KEY = '.meta/rollover-pending.json';
 const DRAFT_KEY = '.meta/daily-draft.json';
 
 const CHANGELOG = [
+  {
+    ver: '3.31.0', date: '2026-12-03',
+    items: [
+      '新增：健身动作库 — 内置 free-exercise-db 876 个动作（公共领域），AI 新增 exercise_guide 工具：给运动建议/答"XX怎么做"前先查库（器械/目标肌肉/难度/分步要领），不再凭记忆编动作；检索支持中文别名（深蹲/卧推/哑铃等 70+ 词）',
+      '新增：聊天动作卡片 — AI 推荐动作处插入 [[exercise:id]] 渲染卡片：双帧轮播动画演示（1746 帧本地 WebP 约 18MB，覆盖 873 动作）+ 器械/肌肉/难度中文标签 + 英文原文步骤折叠；人设 v27，动作库新增 21 项单测全量 440 过'
+    ]
+  },
   {
     ver: '3.30.3', date: '2026-11-25',
     items: [
@@ -681,6 +688,7 @@ import { SettlementGate } from './settlement-gate.js';
 import { StatsManager } from './stats-manager.js';
 import { ExerciseManager } from './exercise-manager.js';
 import { ExerciseTracker } from './exercise-tracker.js';
+import { ExerciseLibrary } from './exercise-library.js';
 import { ScaleManager, recordBodyMeasurement, parseProfileMd, AfuB1, scaleLog, getScaleLog } from './scale-manager.js';
 import { PetManager } from './pet-manager.js';
 import { CultivationManager } from './cultivation-manager.js';
@@ -5333,6 +5341,12 @@ updated: ${profile.startDate}
       };
     };
 
+    // exercise_guide — 查询健身动作库（v3.31.0：876 动作；检索/详情，AI 给运动建议前先查库）
+    this.llmService.onExerciseGuide = async (args) => {
+      if (args && args.id) return ExerciseLibrary.toolDetailResult(args.id);
+      return ExerciseLibrary.toolSearchResult(args || {});
+    };
+
     // 数据变化 → 刷新面板
     this.exerciseManager.onChangeCallback = () => {
       this._refreshExercisePanelIfOpen();
@@ -7632,11 +7646,15 @@ ${dataSection}
     // 链接 [text](url)
     html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener" class="md-link">$1</a>');
 
+    // 动作卡片 [[exercise:动作id]]（v3.31.0，放在所有行内规则之后，卡片内容不再受 markdown 规则影响）
+    // id 段宽松匹配：AI 编造/中文 id 查库失败时 _renderExerciseCard 返回空串，不留语法残留
+    html = html.replace(/\[\[exercise:([^\]]+)\]\]/g, (m, id) => this._renderExerciseCard(id.trim()));
+
     // 换行（连续两个换行 = 段落分隔，单个换行 = <br>）
     html = html.replace(/\n\n/g, '</p><p>');
     html = '<p>' + html + '</p>';
     // 修复：不要在块级元素外面包 <p>
-    html = html.replace(/<p>(<(?:h[123]|ul|ol|pre|table|blockquote|hr)[\s\S]*?<\/(?:h[123]|ul|ol|pre|table|blockquote|hr)>)<\/p>/g, '$1');
+    html = html.replace(/<p>(<(?:h[123]|ul|ol|pre|table|blockquote|hr|div)[\s\S]*?<\/(?:h[123]|ul|ol|pre|table|blockquote|hr|div)>)<\/p>/g, '$1');
     html = html.replace(/<p>\n*<\/p>/g, '');
     // 单个换行转 <br>（在 <p> 内）
     html = html.replace(/\n/g, '<br>');
@@ -7648,6 +7666,26 @@ ${dataSection}
     const div = document.createElement('div');
     div.textContent = text || '';
     return div.innerHTML;
+  }
+
+  // 动作卡片（v3.31.0）— [[exercise:动作id]] 语法渲染：动画演示 + 器械/肌肉/难度标签 + 英文原文步骤
+  // 未知 id（AI 编造）返回空串，不渲染任何内容
+  _renderExerciseCard(id) {
+    const m = ExerciseLibrary.toCardModel(id);
+    if (!m) return '';
+    const tags = [m.equipmentZh, ...m.musclesZh, m.levelZh, m.categoryZh]
+      .filter(Boolean)
+      .map(t => `<span class="ex-tag">${this.escapeHtml(t)}</span>`)
+      .join('');
+    const steps = m.instructions.map(s => `<li>${this.escapeHtml(s)}</li>`).join('');
+    return `<div class="ex-card">`
+      + `<div class="ex-card-head"><span class="ex-card-title">${this.escapeHtml(m.name)}</span><span class="ex-card-tags">${tags}</span></div>`
+      + `<div class="ex-card-anim">`
+      + `<img class="ex-f1" src="${m.frames[0]}" alt="动作演示" loading="lazy" decoding="async" onerror="this.parentNode.style.display='none'">`
+      + `<img class="ex-f2" src="${m.frames[1]}" alt="" loading="lazy" decoding="async" onerror="this.style.display='none'">`
+      + `</div>`
+      + `<details class="ex-card-steps"><summary>分步要领（英文原文，中文讲解见对话）</summary><ol>${steps}</ol></details>`
+      + `</div>`;
   }
 
   formatArgs(args) {

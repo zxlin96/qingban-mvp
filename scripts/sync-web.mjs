@@ -4,7 +4,7 @@
 //   node scripts/sync-web.mjs --check  # 只校验: MD5 比对 + 孤儿检测, 不一致退出码 1
 //
 // 管理范围（仅这些路径参与同步, android assets 根下的 cordova.js 等生成物不碰）:
-//   js/  css/  data/  icons/  index.html  manifest.json  sw.js
+//   js/  css/  data/  icons/  images/  index.html  manifest.json  sw.js
 // 目标:  源目录 → www/ → android/app/src/main/assets/public/
 
 import { createHash } from 'node:crypto';
@@ -20,6 +20,8 @@ const DIR_MAPPINGS = [
   { src: join(ROOT, 'css'), dests: [join(ROOT, 'www', 'css'), join(ANDROID_ASSETS, 'css')] },
   { src: join(ROOT, 'data'), dests: [join(ROOT, 'www', 'data'), join(ANDROID_ASSETS, 'data')] },
   { src: join(ROOT, 'icons'), dests: [join(ROOT, 'www', 'icons'), join(ANDROID_ASSETS, 'icons')] },
+  // v3.31.0 动作库动画帧图（1746 张 WebP，约 18MB）
+  { src: join(ROOT, 'images'), dests: [join(ROOT, 'www', 'images'), join(ANDROID_ASSETS, 'images')] },
 ];
 const FILE_MAPPINGS = [
   { src: join(ROOT, 'index.html'), dests: [join(ROOT, 'www', 'index.html'), join(ANDROID_ASSETS, 'index.html')] },

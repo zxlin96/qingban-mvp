@@ -20,6 +20,8 @@ export class LLMService {
     // 修仙工具回调（v3.27.0）— 由 App 层注入
     this.onGetCultivationStatus = null;
     this.onCultivationExplore = null;
+    // 动作库查询工具回调（v3.31.0）— 由 App 层注入
+    this.onExerciseGuide = null;
 
     // ===== KV Cache 优化：三层缓存 =====
     // 第一层：System Prompt 固定前缀缓存
@@ -564,6 +566,24 @@ ${cultSection}`;
       {
         type: 'function',
         function: {
+          name: 'exercise_guide',
+          description: '查询健身动作库（876 个动作，含器械/目标肌肉/难度/分步要领/动画演示）。给用户运动建议、推荐训练动作，或用户问"XX 怎么做/用什么器械/练哪里"时必须先调用本工具查库，不要凭记忆编造动作细节。用法：先 query 检索（英文关键词优先，如 squat、dumbbell curl；中文常见词也可），选定动作后用 id 查完整步骤。',
+          parameters: {
+            type: 'object',
+            properties: {
+              query: { type: 'string', description: '检索关键词，如 squat、bench press、深蹲、哑铃' },
+              id: { type: 'string', description: '动作 id（取自检索结果），传入则返回该动作的完整分步要领' },
+              muscle: { type: 'string', description: '按目标肌肉筛选（可选），如 chest、lats、quadriceps、glutes、shoulders、biceps、triceps、abdominals' },
+              equipment: { type: 'string', description: '按器械筛选（可选），如 dumbbell、barbell、body only、machine、cable、kettlebells、bands' },
+              level: { type: 'string', enum: ['beginner', 'intermediate', 'expert'], description: '按难度筛选（可选）' },
+              limit: { type: 'number', description: '检索返回数量，默认 5，最多 8' }
+            }
+          }
+        }
+      },
+      {
+        type: 'function',
+        function: {
           name: 'pet_status',
           description: '查询用户虚拟宠物的状态：名字/等级/饱食/清洁/心情/健康/轻币/背包，以及是否生病或离家出走。用户问宠物怎么样了/宠物饿了没/想看宠物时调用。',
           parameters: {
@@ -822,6 +842,16 @@ ${cultSection}`;
             result = 'get_exercise_status 回调未注册';
           }
           displayName = `get_exercise_status(${args.date || 'today'})`;
+          break;
+
+        case 'exercise_guide':
+          if (this.onExerciseGuide) {
+            const guideResult = await this.onExerciseGuide(args);
+            result = typeof guideResult === 'string' ? guideResult : JSON.stringify(guideResult);
+          } else {
+            result = 'exercise_guide 回调未注册';
+          }
+          displayName = `exercise_guide(${args.id ? `id:"${args.id}"` : `"${args.query || ''}"`})`;
           break;
 
         case 'pet_status':

@@ -2295,6 +2295,79 @@ html, body {
   font-style: italic;
 }
 
+/* 动作卡片（v3.31.0 — exercise_guide 工具 + [[exercise:id]] 语法，双帧轮播成动画） */
+.message .ex-card {
+  background: var(--bg3);
+  border: 1px solid var(--rule);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin: 8px 0;
+  max-width: 320px;
+}
+.message .ex-card-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.message .ex-card-title {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--ink);
+}
+.message .ex-card-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.message .ex-tag {
+  font-size: 11px;
+  color: var(--accent3);
+  border: 1px solid var(--accent3);
+  border-radius: 999px;
+  padding: 1px 8px;
+  opacity: 0.85;
+}
+.message .ex-card-anim {
+  position: relative;
+  width: 180px;
+  height: 135px;
+  margin: 0 auto 6px;
+  background: #fff;
+  border-radius: 8px;
+  overflow: hidden;
+}
+.message .ex-card-anim img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.message .ex-card-anim img.ex-f2 {
+  opacity: 0;
+  animation: exFrameSwap 1.6s infinite;
+}
+@keyframes exFrameSwap {
+  0%, 49% { opacity: 0; }
+  50%, 99% { opacity: 1; }
+  100% { opacity: 0; }
+}
+.message .ex-card-steps summary {
+  font-size: 11px;
+  color: var(--ink);
+  opacity: 0.6;
+  cursor: pointer;
+}
+.message .ex-card-steps ol {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--ink);
+  opacity: 0.8;
+}
+
 /* 记忆面板内容区 */
 .memory-day-body {
   padding: 12px 14px;
