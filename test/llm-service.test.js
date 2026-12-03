@@ -18,6 +18,22 @@ const toolCall = (name, args, id = 't1') => ({
   function: { name, arguments: typeof args === 'string' ? args : JSON.stringify(args) },
 });
 
+test('健康动态解读使用有来源的本轮事实，工具执行保持只读', async () => {
+  const { fm, svc } = newSvc({ 'diet/2026-12-03.md': '已记录的午餐' });
+  const healthReview = { kind: 'diet', date: '2026-12-03', facts: { total: 560 }, paths: ['diet/2026-12-03.md'] };
+  const { tools, messages, requestContext } = await svc._prepareChat('请解读这天的饮食记录', [], {
+    currentDate: healthReview.date, healthReview
+  });
+  assert.deepEqual(tools.map(tool => tool.function.name).sort(), ['ask_user', 'get_exercise_status', 'read_file', 'search_files']);
+  assert.match(messages[0].content, /本轮健康记录解读[\s\S]*"total":560/);
+  assert.deepEqual(svc.lastRequest.sources[0], { path: healthReview.paths[0], label: '健康动态' });
+  const maliciousWrite = toolCall('write_file', { path: healthReview.paths[0], content: '模型试图覆盖记录' });
+  assert.match((await svc.executeTool(maliciousWrite, requestContext)).content, /只接受查询和追问/);
+  assert.equal(await fm.readFile(healthReview.paths[0]), '已记录的午餐');
+  const regular = await svc._prepareChat('帮我记录午餐', [], { currentDate: healthReview.date });
+  assert.ok(regular.tools.some(tool => tool.function.name === 'record_metrics'));
+});
+
 describe('固定前缀缓存失效（回归：v3.3.0 KV Cache）', () => {
   test('write_file 修改固定文件时失效缓存，普通文件不失效', async () => {
     const { fm, svc } = newSvc();

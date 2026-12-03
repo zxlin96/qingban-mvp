@@ -49,7 +49,7 @@ export class OnDemandLoader {
   }
 
   // 对话历史共用一个预算，索引行和省略提示也计入。
-  async loadForChat(userText, currentDate) {
+  async loadForChat(userText, currentDate, { healthReview = false } = {}) {
     const settings = window.QINGBAN_SETTINGS || {};
     const days = settings.historyDays ?? 7;
     const index = await this._readIndex();
@@ -58,8 +58,9 @@ export class OnDemandLoader {
     const rows = parseIndex(index);
     const directLookup = ['reports', 'topic'].includes(route.strategy)
       || (!['no_match', 'relative_day'].includes(route.strategy) && /查|回顾|看看|记录|统计|汇总|哪些|什么|几次/.test(userText));
-    const memories = budget > 0 && !directLookup
+    const recalled = budget > 0 && (!directLookup || healthReview)
       ? await this._loadRelatedExperiences(userText, currentDate, rows) : [];
+    const memories = healthReview ? recalled.slice(0, 1) : recalled;
     const indexLines = route.strategy === 'no_match' && days > 0
       && !memories.length
       ? rows.filter(row => /^chat\//.test(row.path)

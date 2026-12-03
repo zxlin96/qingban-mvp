@@ -3,7 +3,7 @@
 
 // ===== 版本号 =====
 // 每次发布修改版本号，App 启动时显示在顶栏，点击可查看 CHANGELOG
-const APP_VERSION = '3.35.0';
+const APP_VERSION = '3.36.0';
 const APP_VERSION_DATE = '2026-12-03';
 // 暴露版本到全局：启动诊断横幅据此判断新包是否真的加载到了最新代码
 window.__qbVersion = APP_VERSION;
@@ -15,6 +15,28 @@ const DRAFT_KEY = '.meta/daily-draft.json';
 const THEME_UPGRADE_KEY = 'qingban-theme-upgrade-335';
 
 const CHANGELOG = [
+  {
+    ver: '3.36.0', date: '2026-12-03',
+    items: [
+      '新增全屏健康动态，自动选图展示近 30 天体重、饮食和训练，保留详细趋势和周报',
+      '动态卡支持查看数据依据，并可带着对应记录回到聊天请轻伴解读',
+      '统一饮食统计读取口径，按各项营养素的实际记录天数计算周均'
+    ]
+  },
+  {
+    ver: '3.35.2', date: '2026-12-03',
+    items: [
+      '饮食记录保存后在聊天中显示热量进度环，展示已记录摄入、目标差额和估算运动消耗',
+      '饮食进度卡随对话保留记录时的数值'
+    ]
+  },
+  {
+    ver: '3.35.1', date: '2026-12-03',
+    items: [
+      '聊天餐食明细改用营养卡片展示热量、营养素和可展开的食物清单，普通宽表格支持横向滑动',
+      '更新运动、打卡、趋势、拍餐、发送和记忆入口的图标造型'
+    ]
+  },
   {
     ver: '3.35.0', date: '2026-12-03',
     items: [
@@ -734,6 +756,10 @@ import { AutoDream } from './auto-dream.js';
 import { NotificationManager } from './notification-manager.js';
 import { HabitManager } from './habit-manager.js';
 import { mdToHtml, escapeHtml } from './md-render.js';
+import { CHAT_TABLE, renderChatTable } from './chat-table.js';
+import { loadNutritionProgress, renderNutritionProgress } from './nutrition-progress.js';
+import { buildHealthFeed, HEALTH_CATEGORIES, healthReference, loadHealthData, resolveHealthReference } from './health-feed.js';
+import { chartWithReadout, renderHealthCard, renderHealthStatus, selectChartReading } from './health-view.js';
 import { IndexManager } from './index-manager.js';
 import { OnDemandLoader } from './on-demand-loader.js';
 import { BackupManager } from './backup-manager.js';
@@ -988,6 +1014,7 @@ class App {
       // 非首次但没有历史 → 显示欢迎语（后台结算进行中时跳过 — 结算完成会发完整问候）
       if (!this._dayRolloverDone && !this._rolloverBgActive) this.showWelcome();
     }
+    if (!firstTime && window.history.state?.qingbanHealth) this._showHealthPage(window.history.state.qingbanHealth);
 
     // 启动后台日期检测（每分钟检查一次，支持运行中跨天自动总结）
     this._startDayCheckTimer();
@@ -998,6 +1025,7 @@ class App {
     // 每 60 秒检查一次（APP 在前台时）——顺带做晚间草稿预生成判断
     this._dayCheckInterval = setInterval(() => {
       this._checkDayRollover();
+      if (this._healthToday && this._healthToday !== this.chatManager.getEffectiveToday()) this._scheduleHealthRefresh();
       this._maybePregenerateDraft();
     }, 60000);
 
@@ -1009,12 +1037,14 @@ class App {
       } else {
         this._checkDayRollover();
         this._checkBackgroundInterruption();
+        this._scheduleHealthRefresh();
       }
     });
 
     // 方式2：window focus 事件（切回 APP 时触发）
     window.addEventListener('focus', () => {
       this._checkDayRollover();
+      this._scheduleHealthRefresh();
     });
 
     // 方式3：Capacitor App 生命周期事件（Android 原生层回调）
@@ -1026,6 +1056,7 @@ class App {
             this._checkDayRollover();
             this._checkBackgroundInterruption();
             this._refreshExercisePanelIfOpen(); // 运动计时跨后台恢复（elapsed 按时间戳实时计算）
+            this._scheduleHealthRefresh();
           } else {
             this._backgroundedAt = Date.now();
           }
@@ -1034,6 +1065,7 @@ class App {
           this._checkDayRollover();
           this._checkBackgroundInterruption();
           this._refreshExercisePanelIfOpen();
+          this._scheduleHealthRefresh();
         });
       } catch (e) {
         console.log('[DayCheck] Capacitor App plugin not available');
@@ -2775,17 +2807,7 @@ ${habits}
       }
     });
 
-    // 顶栏 — 趋势面板
-    document.getElementById('trendBtn').addEventListener('click', () => this._openTrendPanel());
-    document.getElementById('closeTrend').addEventListener('click', () => {
-      document.getElementById('trendOverlay').style.display = 'none';
-    });
-    document.getElementById('trendOverlay').addEventListener('click', (e) => {
-      if (e.target.id === 'trendOverlay') {
-        document.getElementById('trendOverlay').style.display = 'none';
-      }
-    });
-    document.getElementById('trendWeeklyBtn').addEventListener('click', () => this._onWeeklyReportClick());
+    this._bindHealthPage();
 
     // 菜单项 — 日历（日期徽章已从顶栏移入功能菜单）
     document.getElementById('menuCalendar').addEventListener('click', () => {
@@ -2983,6 +3005,7 @@ ${habits}
     const hasPhotos = overrideText === null && this.pendingPhotos.length > 0;
     const sentPhotos = hasPhotos ? [...this.pendingPhotos] : [];
     if (!text && !hasPhotos) return;
+    const healthRef = overrideText === null ? this._pendingHealthRef : null;
 
     // 构建用户消息
     let userContent;
@@ -2999,6 +3022,7 @@ ${habits}
 
     if (overrideText === null) {
       input.value = '';
+      this._clearHealthContext();
       this.autoResize(input);
     }
     this.setProcessing(true);
@@ -3035,17 +3059,17 @@ ${habits}
     }
 
     // 保存上下文用于网络中断后重试（userContent 已含识别文字，重试不会重复识别）
-    this._lastSendContext = { userContent, sentPhotos: photos };
+    this._lastSendContext = { userContent, sentPhotos: photos, healthRef };
 
     // 同一天内不压缩上下文，避免单天对话产生遗忘感
     // 上下文压缩改为仅在跨天(advanceDay)时通过存档+清空来处理
 
     try {
       // 调用流式 LLM 服务（实时渲染，首字即出；自带重试/中断恢复）
-      const result = await this._streamRender(userContent);
+      const result = await this._streamRender(userContent, healthRef);
 
       // 记录到对话历史
-      this.chatManager.addAssistantMessage(result.content);
+      this.chatManager.addAssistantMessage(result.content, result.nutritionProgress);
 
       // 如果之前发了图片，把历史中的图片消息替换为文本摘要
       if (sentPhotos.length > 0) {
@@ -3115,7 +3139,7 @@ ${habits}
   async _retryLastMessage() {
     if (!this._lastSendContext || this.isProcessing) return;
 
-    const { userContent } = this._lastSendContext;
+    const { userContent, healthRef } = this._lastSendContext;
 
     // 移除历史中最后一条 assistant 消息（可能是部分内容或错误）
     const history = this.chatManager.getHistory();
@@ -3134,9 +3158,9 @@ ${habits}
     this.showTyping();
 
     try {
-      const result = await this._streamRender(userContent);
+      const result = await this._streamRender(userContent, healthRef);
 
-      this.chatManager.addAssistantMessage(result.content);
+      this.chatManager.addAssistantMessage(result.content, result.nutritionProgress);
 
       if (result.usage) {
         await this.chatManager.recordTokenUsage(result.usage);
@@ -3358,7 +3382,7 @@ ${habits}
   }
 
   // 流式调用 LLM 并实时渲染（被 sendMessage / _retryLastMessage 复用）
-  async _streamRender(userContent) {
+  async _streamRender(userContent, healthRef = null) {
     const container = document.getElementById('chatMessages');
     let bubble, segment;
     let fullText = '', thinking = '', curTool = '', textStart = 0, thinkingStart = 0;
@@ -3430,20 +3454,39 @@ ${habits}
     const preferenceSource = message?.role === 'user' && !message._systemGenerated ? {
       messageIndex, userText: messageText(message), date: this.chatManager.currentDate,
     } : null;
-    const result = await this.llmService.chatStream(
+    const today = this.chatManager.getEffectiveToday();
+    const healthCard = healthRef ? await resolveHealthReference(healthRef, {
+      stats: this.statsManager, exercise: this.exerciseManager, fm: this.fm, today
+    }).catch(() => null) : null;
+    const healthReview = healthCard ? {
+      kind: healthCard.kind, date: healthCard.date, facts: healthCard.facts, paths: healthCard.paths
+    } : null;
+    const result = healthRef && !healthReview
+      ? { content: '现在找不到这张健康卡对应的记录，暂时无法核对。可以回到健康页刷新，查看最新记录。', toolCalls: [] }
+      : await this.llmService.chatStream(
       userContent,
       // 末尾的当前用户消息由 userContent 携带，不重复发送（修复历史版本每条请求双发最新消息的问题）
       this.chatManager.getHistoryForRequest(),
-      { currentDate: this.chatManager.currentDate, preferenceSource, onAskUser },
+      { currentDate: healthReview ? today : this.chatManager.currentDate, preferenceSource, onAskUser, healthReview },
       onText, onTool, onThinking
     );
     this.hideTyping();
+    if (bubble || result.content) render(result.content || '', true);
+    const nutritionProgress = await loadNutritionProgress(result.toolCalls, this.fm, this.exerciseManager)
+      .catch(err => {
+        console.warn('[App] 读取饮食进度失败:', err);
+        return [];
+      });
+    if (nutritionProgress.length) {
+      const follow = following();
+      ensureBubble().insertAdjacentHTML('beforeend', renderNutritionProgress(nutritionProgress));
+      if (follow) this._scrollToBottom();
+    }
     if (bubble) {
       bubble.classList.remove('streaming');
-      render(result.content || '', true);
       if (!bubble.childElementCount) bubble.remove();
     }
-    return result;
+    return { ...result, nutritionProgress };
   }
 
   // 更新流式消息内容（思考区域 + 正文）
@@ -3463,7 +3506,7 @@ ${habits}
     }
     // 正文
     if (text && text.trim()) {
-      html += this.formatMarkdown(text);
+      html += this.formatMarkdown(text, { mealCards: isFinal });
     }
     // 流式光标（非最终状态）
     if (!isFinal) {
@@ -3684,7 +3727,7 @@ ${habits}
   }
 
   // ===== 消息渲染 =====
-  addMessage(role, text, imageUrl = null, toolCalls = null) {
+  addMessage(role, text, imageUrl = null, toolCalls = null, nutritionProgress = null) {
     const container = document.getElementById('chatMessages');
     const empty = container.querySelector('.empty-chat');
     if (empty) empty.remove();
@@ -3717,7 +3760,7 @@ ${habits}
     } else {
       const div = document.createElement('div');
       div.className = `message ${role}`;
-      div.innerHTML = this.formatMarkdown(text);
+      div.innerHTML = this.formatMarkdown(text, { mealCards: role === 'assistant' });
 
       // system 消息居中显示
       if (role === 'system') {
@@ -3739,6 +3782,9 @@ ${habits}
         div.appendChild(badges);
       }
 
+      if (role === 'assistant' && nutritionProgress) {
+        div.insertAdjacentHTML('beforeend', renderNutritionProgress(nutritionProgress));
+      }
       container.appendChild(div);
     }
 
@@ -3786,7 +3832,7 @@ ${habits}
           this.addMessage('user', msg.content);
         }
       } else if (msg.role === 'assistant') {
-        this.addMessage('assistant', msg.content);
+        this.addMessage('assistant', msg.content, null, null, msg._nutritionProgress);
       } else if (msg.role === 'system') {
         this.addMessage('system', msg.content);
       }
@@ -4680,7 +4726,8 @@ updated: ${profile.startDate}
     const { sources, rounds, tools, conversation } = request;
     const sourceList = sources.map(source =>
       '<li><code>' + escapeHtml(source.path) + '</code>'
-      + (source.experience ? ' · 主动回忆' : source.excerpt ? ' · 片段' : source.index ? ' · 索引' : '') + '</li>').join('');
+      + (source.label ? ' · ' + escapeHtml(source.label)
+        : source.experience ? ' · 主动回忆' : source.excerpt ? ' · 片段' : source.index ? ' · 索引' : '') + '</li>').join('');
     const roundRows = rounds.map((round, index) => '<tr><td>' + (index + 1)
       + '</td><td>约 ' + round.estimatedTokens.toLocaleString() + (round.images ? '（另有 ' + round.images + ' 张图）' : '')
       + '</td><td>' + (round.inputTokens?.toLocaleString() ?? '未返回') + '</td></tr>').join('');
@@ -4865,8 +4912,10 @@ updated: ${profile.startDate}
       const key = extra?.reminderKey || '';
       if (key === 'habitNoon' || key === 'habitEvening' || extra?.type === 'habit') {
         this.showHabitPanel();
-      } else if (key === 'evening' || extra?.type === 'report') {
-        this._openTrendPanel();
+      } else if (extra?.type === 'report') {
+        this._openHealthPage('weekly');
+      } else if (key === 'evening') {
+        this._openHealthPage();
       }
       // morning / 其他 → 聊天页（App 默认视图），无额外路由
     };
@@ -7383,56 +7432,250 @@ ${dayLog || '（昨日无修行动态）'}
     }
   }
 
-  // ===== 趋势面板与 AI 周报 =====
+  // ===== 健康动态、详细趋势与 AI 周报 =====
 
-  async _openTrendPanel() {
-    document.getElementById('trendOverlay').style.display = 'flex';
-    document.getElementById('trendWeeklyBox').style.display = 'none';
-    await this._renderTrend();
+  _bindHealthPage() {
+    const page = document.getElementById('healthPage');
+    document.getElementById('trendBtn').addEventListener('click', () => this._openHealthPage());
+    document.getElementById('closeTrend').addEventListener('click', () => this._closeHealthPage());
+    document.getElementById('healthFeedTab').addEventListener('click', () => this._selectHealthView('feed'));
+    document.getElementById('healthTrendTab').addEventListener('click', () => this._selectHealthView('trend'));
+    document.getElementById('trendWeeklyBtn').addEventListener('click', () => this._onWeeklyReportClick());
+    document.getElementById('removeHealthContext').addEventListener('click', () => {
+      this._clearHealthContext();
+      document.getElementById('messageInput').focus();
+    });
+    window.addEventListener('popstate', ({ state }) => {
+      if (state?.qingbanHealth) this._showHealthPage(state.qingbanHealth);
+      else this._hideHealthPage();
+    });
+    this.fm.onFilesChanged = paths => {
+      if (paths.some(path => /^(?:diet\/\d{4}-\d{2}-\d{2}\.md|BODY_METRICS\.md|\.meta\/(?:metrics-manual|exercise-records|habit-checkins)\.json)$/.test(path))) {
+        this._scheduleHealthRefresh();
+      }
+    };
+    page.addEventListener('click', event => {
+      if (selectChartReading(event)) return;
+      const action = event.target.closest('[data-health-action]');
+      if (!action) return;
+      const type = action.dataset.healthAction;
+      if (type === 'more') this._appendHealthTimeline();
+      if (type === 'retry') this._refreshHealthPage();
+      if (type === 'ask') {
+        const card = this._healthCards?.find(item => item.id === action.closest('[data-health-id]')?.dataset.healthId);
+        if (card) this._askFromHealth(card);
+      }
+      if (type === 'training') {
+        this._closeHealthPage(false);
+        this.showExercisePanel();
+      }
+      if (type === 'weight' || type === 'diet') {
+        this._closeHealthPage(false);
+        const input = document.getElementById('messageInput');
+        if (!input.value.trim()) input.value = type === 'weight' ? '今天体重 ' : '今天吃了 ';
+        this.autoResize(input);
+        input.focus();
+      }
+    });
+    page.addEventListener('keydown', event => {
+      if (event.key === 'Escape') return this._closeHealthPage();
+      if (selectChartReading(event)) return;
+      if (event.target.getAttribute('role') !== 'tab' || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const next = event.key === 'Home' || (event.key !== 'End' && this._healthView !== 'feed') ? 'feed' : 'trend';
+      this._selectHealthView(next);
+      document.getElementById(next === 'feed' ? 'healthFeedTab' : 'healthTrendTab').focus();
+    });
   }
 
-  async _renderTrend() {
-    const weightBox = document.getElementById('trendWeightBox');
-    const calBox = document.getElementById('trendCalorieBox');
-    const macroBox = document.getElementById('trendMacroBox');
-    const exerciseBox = document.getElementById('trendExerciseBox');
-    const habitBox = document.getElementById('trendHabitBox');
-    weightBox.innerHTML = '<div class="trend-empty">加载中...</div>';
+  _openHealthPage(view = 'feed') {
+    if (window.history.state?.qingbanHealth) return this._showHealthPage(view);
+    window.history.pushState({ ...window.history.state, qingbanHealth: view }, '');
+    this._showHealthPage(view);
+  }
+
+  _showHealthPage(view) {
+    const page = document.getElementById('healthPage');
+    if (page.hidden) {
+      this._healthVisibleCount = 10;
+      page.hidden = false;
+      document.querySelector('.app').inert = true;
+      document.getElementById('healthPageTitle').focus({ preventScroll: true });
+    }
+    this._selectHealthView(view);
+  }
+
+  _selectHealthView(view) {
+    this._healthView = view;
+    window.history.replaceState({ ...window.history.state, qingbanHealth: view }, '');
+    const feed = view === 'feed';
+    for (const [id, active] of [['healthFeedTab', feed], ['healthTrendTab', !feed]]) {
+      const tab = document.getElementById(id);
+      tab.setAttribute('aria-selected', String(active));
+      tab.tabIndex = active ? 0 : -1;
+    }
+    document.getElementById('healthFeedPanel').hidden = !feed;
+    document.getElementById('healthTrendPanel').hidden = feed;
+    document.getElementById('healthPageScroll').scrollTop = 0;
+    this._refreshHealthPage({ openReport: view === 'weekly' });
+  }
+
+  _hideHealthPage(restoreFocus = true) {
+    const page = document.getElementById('healthPage');
+    if (page.hidden) return;
+    page.hidden = true;
+    document.querySelector('.app').inert = false;
+    if (restoreFocus) document.getElementById('trendBtn').focus({ preventScroll: true });
+  }
+
+  _closeHealthPage(restoreFocus = true) {
+    this._hideHealthPage(restoreFocus);
+    if (window.history.state?.qingbanHealth) window.history.back();
+  }
+
+  _scheduleHealthRefresh() {
+    if (document.getElementById('healthPage').hidden) return;
+    clearTimeout(this._healthRefreshTimer);
+    this._healthRefreshTimer = setTimeout(() => this._refreshHealthPage(), 100);
+  }
+
+  async _refreshHealthPage({ openReport = false } = {}) {
+    const page = document.getElementById('healthPage');
+    if (page.hidden) return;
+    const view = this._healthView;
+    const generation = this._healthGeneration = (this._healthGeneration ?? 0) + 1;
+    const current = () => !page.hidden && generation === this._healthGeneration;
+    const today = this.chatManager.getEffectiveToday();
+    this._healthToday = today;
+    const status = document.getElementById('healthFeedStatus');
+    if (view === 'feed' && !this._healthCards?.length) status.textContent = '加载记录…';
+    if (view !== 'feed' && !document.getElementById('trendWeightBox').hasChildNodes()) {
+      document.getElementById('trendWeightBox').textContent = '加载记录…';
+    }
     try {
-      const { weights, calories } = await this.statsManager.getDailyStats();
-      const today = this.chatManager._getToday();
-      weightBox.innerHTML = StatsManager.buildWeightSvg(weights, { today });
-      calBox.innerHTML = StatsManager.buildCaloriesSvg(calories, { today });
-      // 三大营养素图：用最新体重换算蛋白质建议区间（1.2~1.6g/kg）
-      const latestWeight = weights.length > 0 ? weights[weights.length - 1].weight : null;
-      macroBox.innerHTML = StatsManager.buildMacroSvg(calories, { today, weightKg: latestWeight });
-      // 运动消耗图（v3.22.0）：直接读运动原始 JSON 的周汇总
-      try {
-        const exerciseWeek = await this.exerciseManager.getWeekSummary(7);
-        exerciseBox.innerHTML = StatsManager.buildExerciseSvg(exerciseWeek.days, { today });
-      } catch (_) {
-        exerciseBox.innerHTML = '<div class="trend-empty">暂无运动记录</div>';
+      const data = await loadHealthData(this.statsManager, this.exerciseManager, this.fm, today);
+      if (!current()) return;
+      if (view === 'feed') this._renderHealthFeed(data);
+      else await this._renderTrend(data, current);
+      if (openReport && current()) {
+        await this._loadLatestHealthReport(current);
+        if (current()) {
+          const report = document.getElementById('healthWeeklySection');
+          report.scrollIntoView({ block: 'start' });
+          report.focus({ preventScroll: true });
+        }
       }
-      // 热力图直接读打卡原始 JSON，不走 stats 缓存
-      // 读取/解析失败必须显式报错：旧版静默吞掉异常渲染空网格，与卡片底色同色的零值格让整卡空白，
-      // 无法区分「没打卡数据」和「数据读取坏了」（v3.22.3）
-      let checkins = [];
-      let checkinError = null;
-      try {
-        checkins = JSON.parse((await this.fm.readFile('.meta/habit-checkins.json')) || '[]');
-      } catch (e) {
-        checkinError = e;
-        console.warn('[趋势] 打卡数据读取失败:', e);
+    } catch (error) {
+      console.warn('[健康] 加载失败:', error.message);
+      if (!current()) return;
+      const box = view === 'feed' ? status : document.getElementById('trendWeightBox');
+      box.innerHTML = '<div>记录读取失败 <button class="btn" type="button" data-health-action="retry">重试</button></div>';
+    }
+  }
+
+  _renderHealthFeed(data) {
+    const cards = buildHealthFeed(data);
+    const featured = [];
+    for (const card of cards) {
+      if (featured.length >= 2) break;
+      if (!featured.some(item => item.category === card.category)) featured.push(card);
+    }
+    this._healthCards = cards;
+    this._healthTimeline = cards.filter(card => !featured.includes(card));
+    const expanded = new Set([...document.querySelectorAll('#healthFeedPanel details[open]')]
+      .map(detail => detail.closest('[data-health-id]')?.dataset.healthId));
+    document.getElementById('healthHighlights').hidden = featured.length === 0;
+    document.getElementById('healthTimeline').hidden = this._healthTimeline.length === 0;
+    document.getElementById('healthHighlightCards').innerHTML = featured.map(card => renderHealthCard(card, data.today)).join('');
+    const timeline = document.getElementById('healthTimelineCards');
+    timeline.innerHTML = this._healthTimeline.slice(0, this._healthVisibleCount).map(card => renderHealthCard(card, data.today)).join('');
+    document.getElementById('healthMore').hidden = this._healthVisibleCount >= this._healthTimeline.length;
+    document.getElementById('healthFeedStatus').innerHTML = renderHealthStatus(cards, data.errors);
+    for (const item of document.querySelectorAll('#healthFeedPanel [data-health-id]')) {
+      if (expanded.has(item.dataset.healthId)) item.querySelector('details').open = true;
+    }
+  }
+
+  _appendHealthTimeline() {
+    const start = this._healthVisibleCount;
+    this._healthVisibleCount += 10;
+    const timeline = this._healthTimeline.slice(start, this._healthVisibleCount);
+    const container = document.getElementById('healthTimelineCards');
+    container.insertAdjacentHTML('beforeend', timeline.map(card => renderHealthCard(card, this._healthToday)).join(''));
+    document.getElementById('healthMore').hidden = this._healthVisibleCount >= this._healthTimeline.length;
+    const heading = container.children[start]?.querySelector('h3');
+    if (heading) {
+      heading.tabIndex = -1;
+      heading.focus();
+    }
+  }
+
+  _askFromHealth(card) {
+    this._closeHealthPage(false);
+    this._pendingHealthRef = healthReference(card);
+    const input = document.getElementById('messageInput');
+    const draft = input.value.trimEnd();
+    const previous = this._healthDraftQuestion;
+    const base = previous && (draft === previous || draft.endsWith('\n\n' + previous))
+      ? draft.slice(0, -previous.length).trimEnd() : draft;
+    input.value = [base, card.question].filter(Boolean).join('\n\n');
+    this._healthDraftQuestion = card.question;
+    document.getElementById('healthContextLabel').textContent = `来自健康动态 · ${HEALTH_CATEGORIES[card.category]} · ${card.date.slice(5)}`;
+    document.getElementById('healthContextChip').hidden = false;
+    this.autoResize(input);
+    input.focus();
+  }
+
+  _clearHealthContext() {
+    this._pendingHealthRef = null;
+    this._healthDraftQuestion = null;
+    document.getElementById('healthContextChip').hidden = true;
+  }
+
+  async _loadLatestHealthReport(current) {
+    const box = document.getElementById('trendWeeklyBox');
+    try {
+      const files = await this.fm.listFiles();
+      const path = files.map(file => file.path).filter(path => /^weekly\/\d{4}-\d{2}-\d{2}\.md$/.test(path)).sort().at(-1);
+      const report = path && await this.fm.readFile(path);
+      if (report && current()) {
+        box.textContent = report;
+        box.style.display = 'block';
       }
-      habitBox.innerHTML = checkinError
-        ? '<div class="trend-empty">打卡数据读取失败: ' + checkinError.message + '</div>'
-        : StatsManager.buildHabitHeatmap(StatsManager.aggregateCheckinCounts(checkins), { today });
-    } catch (e) {
-      weightBox.innerHTML = '<div class="trend-empty">加载失败: ' + e.message + '</div>';
-      calBox.innerHTML = '';
-      macroBox.innerHTML = '';
-      exerciseBox.innerHTML = '';
-      habitBox.innerHTML = '';
+    } catch (error) {
+      if (current()) {
+        box.textContent = '周报暂时无法读取，可以重新生成。';
+        box.style.display = 'block';
+      }
+    }
+  }
+
+  async _renderTrend(data, current) {
+    const { today, weights, calories, exercises, errors } = data;
+    const retry = '<div class="trend-empty">记录读取失败 <button class="btn" type="button" data-health-action="retry">重试</button></div>';
+    const end = weights.filter(row => row.date <= today && row.date >= StatsManager._shiftDate(today, -29)).at(-1);
+    const weight = StatsManager.buildWeightSvg(weights, { today, interactive: true });
+    document.getElementById('trendWeightBox').innerHTML = errors.weight ? retry : end
+      ? chartWithReadout(weight, `${end.date} · ${end.weight} 公斤`) : weight;
+    const interactiveChart = html => chartWithReadout(html, '点选日期查看读数');
+    document.getElementById('trendCalorieBox').innerHTML = errors.diet ? retry
+      : interactiveChart(StatsManager.buildCaloriesSvg(calories, { today, interactive: true }));
+    document.getElementById('trendMacroBox').innerHTML = errors.diet ? retry
+      : interactiveChart(StatsManager.buildMacroSvg(calories, { today, interactive: true }));
+    const exerciseDays = Array.from({ length: 7 }, (_, index) => {
+      const date = StatsManager._shiftDate(today, index - 6);
+      const day = ExerciseManager.summarize(exercises.filter(record => record.date === date));
+      return { date, count: day.count, min: day.totalMin, kcal: day.totalKcal, km: day.totalKm, estimatedCount: day.estimatedCount };
+    });
+    document.getElementById('trendExerciseBox').innerHTML = errors.training ? retry
+      : interactiveChart(StatsManager.buildExerciseSvg(exerciseDays, { today, interactive: true }));
+    try {
+      const raw = await this.fm.readFile('.meta/habit-checkins.json');
+      const counts = StatsManager.aggregateCheckinCounts(raw ? JSON.parse(raw) : []);
+      if (current()) document.getElementById('trendHabitBox').innerHTML = chartWithReadout(
+        StatsManager.buildHabitHeatmap(counts, { today, interactive: true }), `${today} · ${counts[today] || 0} 次打卡`);
+    } catch (_) {
+      if (current()) document.getElementById('trendHabitBox').innerHTML = retry;
     }
   }
 
@@ -7540,7 +7783,7 @@ ${dataSection}
     btn.textContent = '正在生成本周周报...（约 20-40 秒）';
     box.style.display = 'none';
     try {
-      const endDate = this.chatManager._getToday();
+      const endDate = this.chatManager.getEffectiveToday();
       const r = await this._generateWeeklyReport(endDate);
       box.textContent = r.content;
       box.style.display = 'block';
@@ -7589,38 +7832,22 @@ ${dataSection}
     textarea.style.height = Math.min(textarea.scrollHeight, 100) + 'px';
   }
 
-  formatMarkdown(text) {
+  formatMarkdown(text, { mealCards = false } = {}) {
     if (!text) return '';
-    let html = this.escapeHtml(text);
+    const blocks = [];
+    const blockMarker = rendered => `\uE000${blocks.push(rendered) - 1}\uE001`;
 
     // 代码块（```...```）
-    html = html.replace(/```(\w*)\n?([\s\S]*?)```/g, (m, lang, code) => {
-      return `<pre class="md-codeblock"><code>${code.trim()}</code></pre>`;
+    let html = String(text).replace(/```(\w*)\n?([\s\S]*?)```/g, (m, lang, code) => {
+      return blockMarker(`<pre class="md-codeblock"><code>${this.escapeHtml(code.trim())}</code></pre>`);
     });
 
-    // 表格（| ... | ... |）
-    html = html.replace(/((?:^\|.*\|\s*\n)+)/gm, (m, table) => {
-      const lines = table.trim().split('\n');
-      if (lines.length < 2) return m;
-      // 解析表头
-      const headers = lines[0].split('|').map(s => s.trim()).filter(s => s !== '');
-      // 跳过分隔行（第二行 |---|---|）
-      const rows = lines.slice(2).map(line => 
-        line.split('|').map(s => s.trim()).filter(s => s !== '')
-      );
-      let t = '<table class="md-table"><thead><tr>';
-      headers.forEach(h => t += `<th>${h}</th>`);
-      t += '</tr></thead><tbody>';
-      rows.forEach(row => {
-        t += '<tr>';
-        for (let i = 0; i < headers.length; i++) {
-          t += `<td>${row[i] || ''}</td>`;
-        }
-        t += '</tr>';
-      });
-      t += '</tbody></table>';
-      return t + '\n';
+    // 表格独立渲染，流式回复完成后再汇总餐食数据。
+    html = html.replace(CHAT_TABLE, table => {
+      const rendered = renderChatTable(table, { mealCards });
+      return rendered ? blockMarker(rendered) : table;
     });
+    html = this.escapeHtml(html);
 
     // 标题（###, ##, #）
     html = html.replace(/^###\s+(.+)$/gm, '<h3 class="md-h3">$1</h3>');
@@ -7670,6 +7897,9 @@ ${dataSection}
     html = html.replace(/<p>\n*<\/p>/g, '');
     // 单个换行转 <br>（在 <p> 内）
     html = html.replace(/\n/g, '<br>');
+    html = html.replace(/(?:<br>)*\uE000(\d+)\uE001(?:<br>)*/g, (marker, index) =>
+      blocks[index] ? `</p>${blocks[index]}<p>` : marker);
+    html = html.replace(/<p><\/p>/g, '');
 
     return html;
   }

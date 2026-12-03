@@ -594,13 +594,18 @@ version: 4
   // write_file: 写入或覆盖 MD 文件
   async writeFile(path, content) {
     return new Promise((resolve, reject) => {
-      const request = this._tx('readwrite').put({
+      const store = this._tx('readwrite');
+      store.put({
         path,
         content,
         updatedAt: new Date().toISOString()
       });
-      request.onsuccess = () => resolve(`Written ${content.length} chars to ${path}`);
-      request.onerror = () => reject(request.error);
+      const tx = store.transaction;
+      tx.oncomplete = () => {
+        resolve(`Written ${content.length} chars to ${path}`);
+        this.onFilesChanged?.([path]);
+      };
+      tx.onabort = () => reject(tx.error);
     });
   }
 
@@ -613,7 +618,10 @@ version: 4
       let remaining = paths.length;
       let writes = {};
       let error;
-      tx.oncomplete = () => resolve(writes);
+      tx.oncomplete = () => {
+        resolve(writes);
+        this.onFilesChanged?.(Object.keys(writes));
+      };
       tx.onabort = () => reject(error || tx.error);
       for (const path of paths) {
         const request = store.get(path);
@@ -691,9 +699,14 @@ version: 4
   // delete_file: 删除文件
   async deleteFile(path) {
     return new Promise((resolve, reject) => {
-      const request = this._tx('readwrite').delete(path);
-      request.onsuccess = () => resolve(`Deleted ${path}`);
-      request.onerror = () => reject(request.error);
+      const store = this._tx('readwrite');
+      store.delete(path);
+      const tx = store.transaction;
+      tx.oncomplete = () => {
+        resolve(`Deleted ${path}`);
+        this.onFilesChanged?.([path]);
+      };
+      tx.onabort = () => reject(tx.error);
     });
   }
 

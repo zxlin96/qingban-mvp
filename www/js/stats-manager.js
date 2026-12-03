@@ -3,7 +3,7 @@
 // v1 策略：Markdown 是数据源（AI 写入），解析结果缓存到 .meta/daily-stats.json 侧车文件，
 // 源文件未变化（按 updatedAt 签名）时直接命中缓存。历史数据零迁移，装上即可出图。
 // v2 增强（record_metrics 双写）：AI 写 diet/*.md 的同时调用 record_metrics 工具提交结构化
-// 数据到 .meta/metrics-manual.json，读数时双写数据优先于 MD 解析（解析保留兜底历史数据）。
+// 数据到 .meta/metrics-manual.json，用于补齐饮食日志中缺失的每日统计字段。
 // v3 增强（宏量营养素）：diet 文件与 record_metrics 均支持蛋白质/碳水/脂肪克数，趋势面板出
 // 三大营养素堆叠图，周报数据段含宏量日均与「营养观察」缺口汇总（为补剂建议提供依据）。
 // 图表数据只从 IndexedDB 读取，不注入系统提示词（避免破坏 KV Cache 前缀命中）。
@@ -11,6 +11,8 @@
 const STATS_CACHE_KEY = '.meta/daily-stats.json';
 const MANUAL_KEY = '.meta/metrics-manual.json';
 const MEAL_NAMES = ['早餐', '午餐', '晚餐', '加餐', '夜宵', '零食'];
+const NUTRIENTS = { protein: ['蛋白质', 'protein_g'], carbs: ['碳水', 'carbs_g'], fat: ['脂肪', 'fat_g'] };
+const validMetric = value => Number.isFinite(value) && value >= 0 ? value : null;
 
 export class StatsManager {
   constructor(fileManager) {
@@ -45,70 +47,62 @@ export class StatsManager {
   // 解析单个 diet/YYYY-MM-DD.md → { total, meals, protein, carbs, fat } 或 null（无热量数据时）
   // 模板: 分餐段 "## 早餐" + "- 估算热量: ~450 kcal" + "- 估算营养: 蛋白质~15g / 碳水~60g / 脂肪~10g"；
   //       "## 当日汇总" + "- 总估算热量/总蛋白质/总碳水/总脂肪"。宏量缺失时为 null（历史数据容错）
-  static parseDietMd(md) {
+  static parseDietMd(md, { includeSummary = false } = {}) {
     if (!md) return null;
     const num = (s) => {
-      const m = s.match(/估算热量[::]\s*[~≈约]?\s*(\d+(?:\.\d+)?)\s*k?cal/i);
+      const m = s.match(/估算热量[:：]\s*[~≈约]?\s*(\d+(?:\.\d+)?)\s*(?:k?cal|千卡|大卡)/i);
       return m ? parseFloat(m[1]) : null;
     };
     // 容错提取营养素克数：匹配 "总蛋白质: ~75g"、"蛋白质~15g"、"碳水: 60克" 等写法
     const macroNum = (sec, label) => {
-      const m = sec.match(new RegExp(`${label}\\s*[：:]?\\s*[~≈约]?\\s*(\\d+(?:\\.\\d+)?)\\s*(?:g|克)`, 'i'));
+      const field = label.endsWith('碳水') ? label + '(?:化合物)?' : label;
+      const m = sec.match(new RegExp(`${field}\\s*[：:]?\\s*[~≈约]?\\s*(\\d+(?:\\.\\d+)?)\\s*(?:g|克)`, 'i'));
       return m ? parseFloat(m[1]) : null;
     };
 
-    let total = null;
     const meals = [];
-    let protein = null, carbs = null, fat = null;
-    let mealProtein = 0, mealCarbs = 0, mealFat = 0, hasMealMacro = false;
+    const summary = { total: null, protein: null, carbs: null, fat: null };
+    const mealTotals = { protein: null, carbs: null, fat: null };
     const sections = md.split(/^##\s+/m);
     for (const sec of sections) {
       const title = sec.split('\n')[0].trim();
       if (title.startsWith('当日汇总')) {
-        const tm = sec.match(/总估算热量[::]\s*[~≈约]?\s*(\d+(?:\.\d+)?)\s*k?cal/i);
-        if (tm) total = parseFloat(tm[1]);
-        protein = macroNum(sec, '总蛋白质');
-        carbs = macroNum(sec, '总碳水');
-        fat = macroNum(sec, '总脂肪');
+        const tm = sec.match(/总估算热量[:：]\s*[~≈约]?\s*(\d+(?:\.\d+)?)\s*(?:k?cal|千卡|大卡)/i);
+        summary.total = tm ? validMetric(Number(tm[1])) : null;
+        for (const [key, [label]] of Object.entries(NUTRIENTS)) summary[key] = validMetric(macroNum(sec, '总' + label));
         continue;
       }
       if (MEAL_NAMES.some((n) => title.includes(n))) {
-        const v = num(sec);
-        if (v !== null && v > 0) meals.push(title);
-        const p = macroNum(sec, '蛋白质');
-        const c = macroNum(sec, '碳水');
-        const f = macroNum(sec, '脂肪');
-        if (p !== null || c !== null || f !== null) {
-          hasMealMacro = true;
-          mealProtein += p || 0;
-          mealCarbs += c || 0;
-          mealFat += f || 0;
+        let recorded = validMetric(num(sec)) !== null;
+        for (const [key, [label]] of Object.entries(NUTRIENTS)) {
+          const value = validMetric(macroNum(sec, label));
+          if (value !== null) {
+            mealTotals[key] = (mealTotals[key] ?? 0) + value;
+            recorded = true;
+          }
         }
+        if (recorded) meals.push(title);
       }
     }
 
-    if (total === null) {
-      if (meals.length === 0) return null;
-      // 无汇总段 — 容错：无法从纯文本求和（各餐只有热量数字），至少报告有记录
-      total = null;
+    const result = { total: summary.total, meals };
+    for (const key of Object.keys(NUTRIENTS)) {
+      result[key] = summary[key] ?? (mealTotals[key] === null ? null : Math.round(mealTotals[key]));
     }
-    // 汇总段缺宏量时，用各餐"估算营养"行求和兜底
-    if (protein === null && hasMealMacro) protein = Math.round(mealProtein);
-    if (carbs === null && hasMealMacro) carbs = Math.round(mealCarbs);
-    if (fat === null && hasMealMacro) fat = Math.round(mealFat);
-    return { total, meals, protein, carbs, fat };
+    if (!meals.length && [result.total, result.protein, result.carbs, result.fat].every(value => value === null)) return null;
+    return includeSummary ? { ...result, summary } : result;
   }
 
   // ===== 缓存与数据获取 =====
 
-  async getDailyStats(force = false) {
+  async getDailyStats(force = false, { partial = false } = {}) {
     const all = await this.fm.listFiles();
     const dietFiles = all.filter((f) => /^diet\/\d{4}-\d{2}-\d{2}\.md$/.test(f.path));
     const metricsFile = all.find((f) => f.path === 'BODY_METRICS.md');
     const manualFile = all.find((f) => f.path === MANUAL_KEY);
     const signature = JSON.stringify({
-      v: 2, // v2: calories 条目新增 protein/carbs/fat，旧缓存签名不匹配自动重建
-      diet: dietFiles.map((f) => `${f.path}:${f.updatedAt}`).sort(),
+      v: 3,
+      diet: dietFiles.map((f) => `${f.path}:${f.updatedAt}:${f.size}`).sort(),
       metrics: metricsFile ? metricsFile.updatedAt : '',
       manual: manualFile ? manualFile.updatedAt : '',
     });
@@ -118,42 +112,68 @@ export class StatsManager {
       if (cached && cached.signature === signature) return { weights: cached.weights, calories: cached.calories };
     }
 
-    const weights = StatsManager.parseBodyMetrics(await this.fm.readFile('BODY_METRICS.md'), this._today());
     const manual = await this._loadManual();
-    const calories = [];
-    const dietDates = new Set();
-    for (const f of dietFiles) {
-      const date = (f.path.match(/(\d{4}-\d{2}-\d{2})/) || [])[1];
-      if (date) dietDates.add(date);
-      const parsed = StatsManager.parseDietMd(await this.fm.readFile(f.path));
-      const merged = StatsManager.mergeCaloriesDay(parsed, manual[date]);
-      if (date && merged) calories.push({ date, total: merged.total, meals: merged.meals, protein: merged.protein ?? null, carbs: merged.carbs ?? null, fat: merged.fat ?? null });
+    const [weightResult, calorieResult] = await Promise.allSettled([
+      this._readWeights(manual),
+      this._readCalories(dietFiles, manual)
+    ]);
+    const errors = {};
+    if (weightResult.status === 'rejected') errors.weight = weightResult.reason;
+    if (calorieResult.status === 'rejected') errors.diet = calorieResult.reason;
+    const weights = weightResult.value ?? [];
+    const calories = calorieResult.value ?? [];
+    if (Object.keys(errors).length) {
+      if (!partial) throw errors.weight ?? errors.diet;
+      return { weights, calories, errors };
     }
-    // 双写数据存在但 diet 文件缺失的日期（AI 漏写 MD 或写失败时仍有结构化数据）
-    for (const [date, day] of Object.entries(manual)) {
-      if (dietDates.has(date)) continue;
-      const mealNames = (day.meals || []).map((m) => m.name);
-      if (mealNames.length > 0 || typeof day.total === 'number') {
-        calories.push({ date, total: typeof day.total === 'number' ? day.total : null, meals: mealNames, protein: day.protein_g ?? null, carbs: day.carbs_g ?? null, fat: day.fat_g ?? null });
-      }
-    }
-    calories.sort((a, b) => a.date.localeCompare(b.date));
+    await this.fm.writeFile(STATS_CACHE_KEY, JSON.stringify({
+      signature, updatedAt: new Date().toISOString(), weights, calories,
+    })).catch(() => {});
+    return { weights, calories };
+  }
 
+  async getCaloriesDay(date, { includeSources = false } = {}) {
+    const path = `diet/${date}.md`;
+    const [md, manual] = await Promise.all([this.fm.readFile(path), this._loadManual()]);
+    const parsed = StatsManager.parseDietMd(md, { includeSummary: true });
+    const structured = manual[date];
+    const daily = StatsManager.mergeCaloriesDay(parsed, structured);
+    if (!includeSources || !daily) return daily;
+    const sources = parsed ? [path] : [];
+    const fields = [['total', 'total'], ...Object.entries(NUTRIENTS).map(([key, [, field]]) => [key, field])];
+    if (fields.some(([key, field]) => parsed?.summary[key] == null && validMetric(structured?.[field]) !== null)
+        || daily.meals.some(meal => !parsed?.meals.includes(meal))) sources.push(MANUAL_KEY);
+    return { ...daily, sources };
+  }
+
+  async _readCalories(dietFiles, manual) {
+    const calories = [];
+    const dates = new Set(Object.keys(manual).filter(date => /^\d{4}-\d{2}-\d{2}$/.test(date)));
+    for (const f of dietFiles) {
+      const date = f.path.slice(5, 15);
+      dates.delete(date);
+      const parsed = StatsManager.parseDietMd(await this.fm.readFile(f.path), { includeSummary: true });
+      const merged = StatsManager.mergeCaloriesDay(parsed, manual[date]);
+      if (merged) calories.push({ date, ...merged });
+    }
+    for (const date of dates) {
+      const merged = StatsManager.mergeCaloriesDay(null, manual[date]);
+      if (merged) calories.push({ date, ...merged });
+    }
+    return calories.sort((a, b) => a.date.localeCompare(b.date));
+  }
+
+  async _readWeights(manual) {
+    const weights = StatsManager.parseBodyMetrics(await this.fm.readFile('BODY_METRICS.md'), this._today())
+      .map(row => ({ ...row, source: 'BODY_METRICS.md' }));
+    const dates = new Set(weights.map(row => row.date));
     // 双写体重：BODY_METRICS 表缺失的日期用 record_metrics 提交的体重补齐
     for (const [date, day] of Object.entries(manual)) {
-      if (typeof day.weight === 'number' && !weights.some((w) => w.date === date)) {
-        weights.push({ date, weight: day.weight });
+      if (Number.isFinite(day?.weight) && day.weight > 0 && /^\d{4}-\d{2}-\d{2}$/.test(date) && !dates.has(date)) {
+        weights.push({ date, weight: day.weight, source: MANUAL_KEY });
       }
     }
-    weights.sort((a, b) => a.date.localeCompare(b.date));
-
-    await this.fm.writeFile(STATS_CACHE_KEY, JSON.stringify({
-      signature,
-      updatedAt: new Date().toISOString(),
-      weights,
-      calories,
-    }));
-    return { weights, calories };
+    return weights.sort((a, b) => a.date.localeCompare(b.date));
   }
 
   // ===== record_metrics 结构化双写（v2，v3 加宏量营养素）=====
@@ -218,33 +238,31 @@ export class StatsManager {
     }
   }
 
-  // 合并单日热量与宏量营养素：双写数据优先于 MD 解析（餐次名合并去重，total/宏量取双写值）
+  // 明确的当日汇总优先，结构化记录补齐缺项，其后才使用各餐估算的兼容汇总。
   // mdDay: { total, meals, protein, carbs, fat } | null；manualDay: { meals: [{name, kcal, protein_g...}], total, protein_g... } | undefined
   static mergeCaloriesDay(mdDay, manualDay) {
-    if (!manualDay) return mdDay || null;
-    // manual 完全无有效内容（无餐次/无热量/无宏量）→ 原样返回 MD 解析结果
-    const manualEmpty = (manualDay.meals || []).length === 0
-      && !(typeof manualDay.total === 'number' && manualDay.total > 0)
-      && !['protein_g', 'carbs_g', 'fat_g'].some((k) => typeof manualDay[k] === 'number' && manualDay[k] > 0);
-    if (manualEmpty) return mdDay || null;
-    const names = new Set(mdDay?.meals || []);
-    for (const m of manualDay.meals || []) {
-      if (m && m.name) names.add(m.name);
-    }
-    const meals = [...names];
-    let total = null;
-    if (typeof manualDay.total === 'number' && manualDay.total > 0) {
-      total = manualDay.total;
-    } else if (mdDay && typeof mdDay.total === 'number') {
-      total = mdDay.total;
-    }
-    if (meals.length === 0 && total === null) return mdDay || null;
-    const macro = (manualKey, mdKey) => {
-      if (typeof manualDay[manualKey] === 'number' && manualDay[manualKey] > 0) return manualDay[manualKey];
-      if (mdDay && typeof mdDay[mdKey] === 'number') return mdDay[mdKey];
-      return null;
+    const { summary, ...fallback } = mdDay ?? {};
+    const manualMeals = Array.isArray(manualDay?.meals) ? manualDay.meals.map(meal => meal?.name).filter(name => typeof name === 'string' && name) : [];
+    const manualHasData = manualMeals.length > 0 || ['total', ...Object.values(NUTRIENTS).map(([, field]) => field)]
+      .some(key => validMetric(manualDay?.[key]) > 0);
+    if (!manualHasData) return mdDay ? fallback : null;
+    const value = (key, manualKey) => validMetric(summary?.[key])
+      ?? validMetric(manualDay?.[manualKey]) ?? validMetric(fallback[key]);
+    return {
+      total: value('total', 'total'),
+      meals: [...new Set([...(fallback.meals ?? []), ...manualMeals])],
+      ...Object.fromEntries(Object.entries(NUTRIENTS).map(([key, [, field]]) => [key, value(key, field)]))
     };
-    return { total, meals, protein: macro('protein_g', 'protein'), carbs: macro('carbs_g', 'carbs'), fat: macro('fat_g', 'fat') };
+  }
+
+  static nutritionAverages(calories) {
+    const recorded = calories.filter(row => [row.protein, row.carbs, row.fat].some(value => value > 0)
+      || row.total > 0 || row.meals?.length);
+    return Object.fromEntries(Object.keys(NUTRIENTS).map(key => {
+      const values = recorded.map(row => validMetric(row[key])).filter(value => value !== null);
+      return [key, { days: values.length, average: values.length
+        ? Math.round(values.reduce((sum, value) => sum + value, 0) / values.length) : null }];
+    }));
   }
 
   _readCache() {
@@ -268,54 +286,65 @@ export class StatsManager {
 
   // ===== 图表生成（纯函数，返回 SVG 字符串，颜色走 CSS 变量跟随主题）=====
 
-  // 体重折线图 — 最近 days 天（有数据的点连线）
-  static buildWeightSvg(weights, { days = 30, today = null } = {}) {
-    const W = 340, H = 160, L = 40, R = 14, T = 16, B = 24;
-    const iw = W - L - R, ih = H - T - B;
-    if (!weights || weights.length === 0) {
-      return '<div class="trend-empty">暂无体重记录，对话中说「体重XX公斤」即可记录</div>';
-    }
-    const end = today || weights[weights.length - 1].date;
+  // 体重图：动态卡按实际记录数量选点图或折线，长间隔保留断点。
+  static buildWeightSvg(weights, { days = 30, today = null, interactive = false, baseline = null } = {}) {
+    const W = 340, H = 150, L = 40, R = 18, T = 14, B = 24;
+    const end = today || weights?.at(-1)?.date || this._todayStatic();
     const start = this._shiftDate(end, -(days - 1));
-    const pts = weights.filter((w) => w.date >= start && w.date <= end);
-    if (pts.length === 0) {
-      return '<div class="trend-empty">近 30 天暂无体重记录</div>';
+    const points = (weights || []).filter(row => /^\d{4}-\d{2}-\d{2}$/.test(row.date) && row.date >= start
+      && row.date <= end && Number.isFinite(row.weight) && row.weight > 0)
+      .sort((a, b) => a.date.localeCompare(b.date));
+    if (!points.length) return '<div class="trend-empty">近 30 天暂无体重记录</div>';
+
+    const values = points.map(point => point.weight);
+    if (Number.isFinite(baseline)) values.push(baseline);
+    const pad = Math.max(0.2, (Math.max(...values) - Math.min(...values)) * 0.1);
+    const min = Math.min(...values) - pad, max = Math.max(...values) + pad;
+    const t0 = Date.parse(start), span = Math.max(86400000, Date.parse(end) - t0);
+    const x = date => (L + (Date.parse(date) - t0) / span * (W - L - R)).toFixed(1);
+    const y = value => (T + (max - value) / (max - min) * (H - T - B)).toFixed(1);
+    const last = points.at(-1);
+    const first = points[0];
+    const segments = [];
+    for (const point of points) {
+      if (!segments.length || (interactive && Date.parse(point.date) - Date.parse(segments.at(-1).at(-1).date) > 7 * 86400000)) segments.push([]);
+      segments.at(-1).push(point);
     }
-    const vals = pts.map((p) => p.weight);
-    let min = Math.min(...vals), max = Math.max(...vals);
-    if (max - min < 0.5) { min -= 0.5; max += 0.5; }
-    else { min -= 0.2; max += 0.2; }
-    const t0 = new Date(`${start}T00:00:00`).getTime();
-    const t1 = new Date(`${end}T00:00:00`).getTime();
-    const x = (d) => L + ((new Date(`${d}T00:00:00`).getTime() - t0) / (t1 - t0)) * iw;
-    const y = (v) => T + (1 - (v - min) / (max - min)) * ih;
+    const lines = interactive && points.length < 3 ? '' : segments.filter(segment => segment.length > 1).map(segment =>
+      `<polyline points="${segment.map(point => x(point.date) + ',' + y(point.weight)).join(' ')}" fill="none" stroke="var(--accent3)" stroke-width="2.2" stroke-linejoin="round"/>`).join('');
+    const dots = points.map(point => {
+      const label = `${point.date} · ${point.weight} 公斤`;
+      const dot = `<circle class="health-weight-dot" cx="${x(point.date)}" cy="${y(point.weight)}" r="3.2" fill="var(--accent3)"/>`;
+      if (!interactive) return dot;
+      return `<g ${StatsManager.chartReadingAttributes(label, point === last)}>
+        <circle cx="${x(point.date)}" cy="${y(point.weight)}" r="11" fill="transparent"/>${dot}</g>`;
+    }).join('');
+    const marker = Number.isFinite(baseline)
+      ? `<path d="M${L} ${y(baseline)} H${W - R}" stroke="var(--accent2)" stroke-dasharray="4 4"><title>近期中位数 ${baseline} 公斤</title></path>`
+      : '';
+    return `<svg viewBox="0 0 ${W} ${H}" class="trend-svg" role="group" aria-label="体重记录，单位公斤">
+      ${[max, (min + max) / 2, min].map(value => `<path d="M${L} ${y(value)} H${W - R}" stroke="var(--rule)" stroke-dasharray="3 3"/>
+        <text x="4" y="${Number(y(value)) + 4}" class="trend-axis">${value.toFixed(1)}</text>`).join('')}
+      ${marker}${lines}${dots}
+      ${interactive ? '' : `<text x="${x(last.date)}" y="${Number(y(last.weight)) - 8}" text-anchor="end" class="trend-val">${last.weight}kg</text>`}
+      <text x="${L}" y="${H - 6}" class="trend-axis">${start.slice(5)}</text>
+      <text x="${W - R}" y="${H - 6}" text-anchor="end" class="trend-axis">${end.slice(5)}</text>
+    </svg><div class="trend-caption">共 ${points.length} 次记录 · ${first.date} 至 ${last.date}</div>`;
+  }
 
-    const poly = pts.map((p) => `${x(p.date).toFixed(1)},${y(p.weight).toFixed(1)}`).join(' ');
-    const dots = pts.map((p) =>
-      `<circle cx="${x(p.date).toFixed(1)}" cy="${y(p.weight).toFixed(1)}" r="2.6" fill="var(--accent3)"><title>${p.date} ${p.weight}kg</title></circle>`
-    ).join('');
-    const last = pts[pts.length - 1];
-    const first = pts[0];
-    const pad2 = (s) => s.slice(5); // MM-DD
+  // 读数由调用方用已校验的日期和数值组装。
+  static chartReadingAttributes(label, selected) {
+    return `role="button" tabindex="${selected ? 0 : -1}" aria-pressed="${selected}" aria-label="${label}" data-chart-reading="${label}"`;
+  }
 
-    return `<svg viewBox="0 0 ${W} ${H}" class="trend-svg" preserveAspectRatio="xMidYMid meet">
-  <defs><linearGradient id="qb-wgrad" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--accent3)" stop-opacity="0.2"/><stop offset="1" stop-color="var(--accent3)" stop-opacity="0"/></linearGradient></defs>
-  <line x1="${L}" y1="${y(max).toFixed(1)}" x2="${W - R}" y2="${y(max).toFixed(1)}" stroke="var(--rule)" stroke-dasharray="3 3"/>
-  <line x1="${L}" y1="${y(min).toFixed(1)}" x2="${W - R}" y2="${y(min).toFixed(1)}" stroke="var(--rule)" stroke-dasharray="3 3"/>
-  <text x="4" y="${(y(max) + 4).toFixed(1)}" class="trend-axis">${max.toFixed(1)}</text>
-  <text x="4" y="${(y(min) + 4).toFixed(1)}" class="trend-axis">${min.toFixed(1)}</text>
-  <polygon points="${L},${(T + ih).toFixed(1)} ${poly} ${(W - R).toFixed(1)},${(T + ih).toFixed(1)}" fill="url(#qb-wgrad)"/>
-  <polyline points="${poly}" fill="none" stroke="var(--accent3)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
-  ${dots}
-  <text x="${x(last.date).toFixed(1)}" y="${(y(last.weight) - 8).toFixed(1)}" text-anchor="${pts.length > 1 ? 'end' : 'middle'}" class="trend-val">${last.weight}kg</text>
-  <text x="${L}" y="${H - 6}" class="trend-axis">${pad2(first.date)}</text>
-  <text x="${W - R}" y="${H - 6}" text-anchor="end" class="trend-axis">${pad2(last.date)}</text>
-</svg>
-<div class="trend-caption">共 ${pts.length} 次记录${first.date !== last.date ? ` · ${first.date} ~ ${last.date}` : ''}</div>`;
+  static chartDateControl(svg, label, { interactive, selected, cx, slot, height }) {
+    if (!interactive) return svg;
+    return `<g ${this.chartReadingAttributes(label, selected)}>
+      <rect class="health-trend-hit" x="${cx - slot / 2}" width="${slot}" height="${height}" fill="transparent"/>${svg}</g>`;
   }
 
   // 热量柱状图 — 最近 days 天（含无记录的日期占位）
-  static buildCaloriesSvg(calories, { days = 7, today = null, goal = 0 } = {}) {
+  static buildCaloriesSvg(calories, { days = 7, today = null, goal = 0, interactive = false } = {}) {
     const W = 340, H = 160, L = 40, R = 14, T = 16, B = 24;
     const iw = W - L - R, ih = H - T - B;
     const end = today || this._todayStatic();
@@ -323,24 +352,28 @@ export class StatsManager {
     for (let i = days - 1; i >= 0; i--) dayList.push(this._shiftDate(end, -i));
     const map = new Map((calories || []).map((c) => [c.date, c]));
     const rows = dayList.map((d) => ({ date: d, ...(map.get(d) || { total: null, meals: [] }) }));
-    const hasAny = rows.some((r) => r.total !== null && r.total > 0);
+    const recorded = rows.filter(r => validMetric(r.total) !== null);
+    const hasAny = recorded.length > 0;
     if (!hasAny) {
       return '<div class="trend-empty">近 7 天暂无饮食记录，说「午餐吃了…」即可自动记录</div>';
     }
-    const maxVal = Math.max(2000, ...rows.map((r) => r.total || 0)) * 1.1;
+    const maxVal = Math.max(2000, goal, ...recorded.map(r => r.total)) * 1.1;
     const slot = iw / days;
     const bw = Math.min(34, slot * 0.6);
     const bars = rows.map((r, i) => {
       const cx = L + slot * i + slot / 2;
-      if (!r.total) {
-        return `<rect x="${(cx - bw / 2).toFixed(1)}" y="${(T + ih - 2).toFixed(1)}" width="${bw.toFixed(1)}" height="2" fill="var(--rule)" rx="1"><title>${r.date} 无记录</title></rect>
-          <text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" class="trend-axis">${r.date.slice(5)}</text>`;
+      const wrap = svg => this.chartDateControl(svg, validMetric(r.total) === null ? `${r.date} · 无饮食记录`
+        : `${r.date} · 已记录约 ${r.total} 千卡`, { interactive, selected: i === days - 1, cx, slot, height: H });
+      if (validMetric(r.total) === null) {
+        return wrap(`<rect x="${(cx - bw / 2).toFixed(1)}" y="${(T + ih - 2).toFixed(1)}" width="${bw.toFixed(1)}" height="2" fill="var(--rule)" rx="1"><title>${r.date} 无记录</title></rect>
+          <text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" class="trend-axis">${r.date.slice(5)}</text>`);
       }
       const h = Math.max(2, ((r.total / maxVal) * ih));
       const color = goal > 0 && r.total > goal ? 'var(--accent2)' : 'var(--accent)';
-      return `<rect x="${(cx - bw / 2).toFixed(1)}" y="${(T + ih - h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${color}"><title>${r.date} 约${r.total} kcal（${r.meals.join('、') || '未分段'}）</title></rect>
+      const mealCount = Array.isArray(r.meals) ? r.meals.length : 0;
+      return wrap(`<rect x="${(cx - bw / 2).toFixed(1)}" y="${(T + ih - h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${color}"><title>${r.date} 约${r.total} kcal · 已记录 ${mealCount} 餐</title></rect>
         <text x="${cx.toFixed(1)}" y="${(T + ih - h - 4).toFixed(1)}" text-anchor="middle" class="trend-val">${Math.round(r.total)}</text>
-        <text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" class="trend-axis">${r.date.slice(5)}</text>`;
+        <text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" class="trend-axis">${r.date.slice(5)}</text>`);
     }).join('');
     const goalLine = goal > 0
       ? `<line x1="${L}" y1="${(T + ih - (goal / maxVal) * ih).toFixed(1)}" x2="${W - R}" y2="${(T + ih - (goal / maxVal) * ih).toFixed(1)}" stroke="var(--accent2)" stroke-dasharray="4 3"/><text x="4" y="${(T + ih - (goal / maxVal) * ih + 4).toFixed(1)}" class="trend-axis">目标</text>`
@@ -351,12 +384,12 @@ export class StatsManager {
   ${goalLine}
   ${bars}
 </svg>
-<div class="trend-caption">日均约 ${Math.round(rows.reduce((s, r) => s + (r.total || 0), 0) / rows.filter((r) => r.total).length)} kcal</div>`;
+<div class="trend-caption">日均约 ${Math.round(recorded.reduce((sum, row) => sum + row.total, 0) / recorded.length)} kcal · 有记录 ${recorded.length} 天</div>`;
   }
 
   // 三大营养素堆叠柱状图 — 最近 days 天（自下而上：碳水/脂肪/蛋白质，单位 g）
   // weightKg 可选：传入时 caption 附蛋白质建议区间（减脂期 1.2~1.6g/kg 体重）
-  static buildMacroSvg(calories, { days = 7, today = null, weightKg = null } = {}) {
+  static buildMacroSvg(calories, { days = 7, today = null, weightKg = null, interactive = false } = {}) {
     const W = 340, H = 160, L = 34, R = 14, T = 16, B = 24;
     const iw = W - L - R, ih = H - T - B;
     const end = today || this._todayStatic();
@@ -373,31 +406,33 @@ export class StatsManager {
     const bw = Math.min(34, slot * 0.6);
     const bars = rows.map((r, i) => {
       const cx = L + slot * i + slot / 2;
+      const readings = Object.entries(NUTRIENTS).map(([key, [label]]) => label + (validMetric(r[key]) === null ? '未记录' : '约 ' + r[key] + ' 克'));
+      const wrap = svg => this.chartDateControl(svg, `${r.date} · ${readings.join(' · ')}`,
+        { interactive, selected: i === days - 1, cx, slot, height: H });
       const p = r.protein || 0, c = r.carbs || 0, f = r.fat || 0;
       if (!p && !c && !f) {
-        return `<rect x="${(cx - bw / 2).toFixed(1)}" y="${(T + ih - 2).toFixed(1)}" width="${bw.toFixed(1)}" height="2" fill="var(--rule)" rx="1"><title>${r.date} 无营养数据</title></rect>
-          <text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" class="trend-axis">${r.date.slice(5)}</text>`;
+        return wrap(`<rect x="${(cx - bw / 2).toFixed(1)}" y="${(T + ih - 2).toFixed(1)}" width="${bw.toFixed(1)}" height="2" fill="var(--rule)" rx="1"><title>${r.date} 无营养数据</title></rect>
+          <text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" class="trend-axis">${r.date.slice(5)}</text>`);
       }
       const hC = (c / maxVal) * ih, hF = (f / maxVal) * ih, hP = (p / maxVal) * ih;
       const yC = T + ih - hC, yF = yC - hF, yP = yF - hP;
       const seg = (y, h, color, label, val, topRound) => (h < 1.5 ? '' :
         `<rect x="${(cx - bw / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="${topRound ? 3 : 0}" fill="${color}"><title>${r.date} ${label}约${Math.round(val)}g</title></rect>`);
-      return `${seg(yC, hC, 'var(--accent)', '碳水', c)}${seg(yF, hF, 'var(--accent2)', '脂肪', f)}${seg(yP, hP, 'var(--accent3)', '蛋白质', p, true)}
+      return wrap(`${seg(yC, hC, 'var(--accent)', '碳水', c)}${seg(yF, hF, 'var(--accent2)', '脂肪', f)}${seg(yP, hP, 'var(--accent3)', '蛋白质', p, true)}
         <text x="${cx.toFixed(1)}" y="${(yP - 4).toFixed(1)}" text-anchor="middle" class="trend-val">${Math.round(p + c + f)}g</text>
-        <text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" class="trend-axis">${r.date.slice(5)}</text>`;
+        <text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" class="trend-axis">${r.date.slice(5)}</text>`);
     }).join('');
-    // 日均分母与画柱口径一致：三项全为 0/缺失的天不参与平均（初始化写入的 0/0/0 天不画柱，也不应摊薄日均）
-    const mRows = rows.filter((r) => (r.protein || 0) + (r.carbs || 0) + (r.fat || 0) > 0);
-    const avg = (k) => Math.round(mRows.reduce((s, r) => s + (r[k] || 0), 0) / mRows.length);
+    const averages = StatsManager.nutritionAverages(rows);
+    const avg = key => averages[key].average === null ? '未记录' : averages[key].average + 'g';
     const goalHint = weightKg > 0 ? ` · 蛋白目标 ${(weightKg * 1.2).toFixed(0)}~${(weightKg * 1.6).toFixed(0)}g` : '';
     return `<svg viewBox="0 0 ${W} ${H}" class="trend-svg" preserveAspectRatio="xMidYMid meet">
   ${bars}
 </svg>
-<div class="trend-caption"><span class="lg lg-p">蛋白质</span> <span class="lg lg-f">脂肪</span> <span class="lg lg-c">碳水</span> · 日均 蛋白${avg('protein')}g / 碳水${avg('carbs')}g / 脂肪${avg('fat')}g${goalHint}</div>`;
+<div class="trend-caption"><span class="lg lg-p">蛋白质</span> <span class="lg lg-f">脂肪</span> <span class="lg lg-c">碳水</span> · 日均 蛋白${avg('protein')} / 碳水${avg('carbs')} / 脂肪${avg('fat')}${goalHint}<br>有效天数 蛋白质 ${averages.protein.days} · 碳水 ${averages.carbs.days} · 脂肪 ${averages.fat.days}</div>`;
   }
 
   // 打卡热力图 — 最近 days 天（7 列 × N 行，颜色深浅 = 当日打卡条数）
-  static buildHabitHeatmap(checkinsByDate, { days = 28, today = null } = {}) {
+  static buildHabitHeatmap(checkinsByDate, { days = 28, today = null, interactive = false } = {}) {
     const W = 340, GAP = 8, T = 6;
     const rows = Math.ceil(days / 7);
     // 格子尺寸按画布宽度反推并水平居中铺满卡片（v3.6.0 旧版 11px 格子仅占画布 30%，挤在左上角）
@@ -417,7 +452,8 @@ export class StatsManager {
       // 零打卡格必须与卡片底色（.trend-box 的 --bg3）可区分：v3.22.2 及之前两者同为 --bg3，
       // 无打卡数据时整卡空白，无法区分「没打卡」和「数据读取坏了」（v3.22.3）
       const fill = n === 0 ? 'var(--bg2)' : 'var(--accent)';
-      return `<rect x="${x}" y="${y}" width="${CELL}" height="${CELL}" rx="6" fill="${fill}"${n ? ` fill-opacity="${opacity}"` : ''}><title>${d}：${n} 次打卡</title></rect>`;
+      const control = interactive ? ' ' + this.chartReadingAttributes(`${d} · ${n} 次打卡`, i === days - 1) : '';
+      return `<rect x="${x}" y="${y}" width="${CELL}" height="${CELL}" rx="6" fill="${fill}"${n ? ` fill-opacity="${opacity}"` : ''}${control}><title>${d}：${n} 次打卡</title></rect>`;
     }).join('');
     // 图注带窗口内累计次数：数据没读出来时「共 0 次打卡」一目了然
     const total = dayList.reduce((s, d) => s + (countMap.get(d) || 0), 0);
@@ -451,7 +487,7 @@ export class StatsManager {
 
   // 运动消耗柱状图 — 最近 days 天（输入 exerciseManager.getWeekSummary(days).days：[{date, count, min, km, kcal}]）
   // kcal 柱 + caption 周总消耗/总距离/活跃天数（v3.22.0 运动板块）
-  static buildExerciseSvg(exerciseDays, { days = 7, today = null } = {}) {
+  static buildExerciseSvg(exerciseDays, { days = 7, today = null, interactive = false } = {}) {
     const W = 340, H = 160, L = 40, R = 14, T = 16, B = 24;
     const iw = W - L - R, ih = H - T - B;
     const end = today || this._todayStatic();
@@ -471,15 +507,18 @@ export class StatsManager {
     const bw = Math.min(34, slot * 0.6);
     const bars = rows.map((r, i) => {
       const cx = L + slot * i + slot / 2;
+      const reading = `${r.date} · ${r.estimatedCount || r.kcal ? '估算消耗约 ' + r.kcal + ' 千卡'
+        : r.count ? '有运动记录，暂无消耗估算' : '无运动记录'}`;
+      const wrap = svg => this.chartDateControl(svg, reading, { interactive, selected: i === days - 1, cx, slot, height: H });
       if (!r.kcal) {
         const info = r.estimatedCount ? '估算消耗约 0 kcal' : r.count ? '有运动记录，暂无消耗估算' : '无运动记录';
-        return `<rect x="${(cx - bw / 2).toFixed(1)}" y="${(T + ih - 2).toFixed(1)}" width="${bw.toFixed(1)}" height="2" fill="var(--rule)" rx="1"><title>${r.date} ${info}</title></rect>
-          <text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" class="trend-axis">${r.date.slice(5)}</text>`;
+        return wrap(`<rect x="${(cx - bw / 2).toFixed(1)}" y="${(T + ih - 2).toFixed(1)}" width="${bw.toFixed(1)}" height="2" fill="var(--rule)" rx="1"><title>${r.date} ${info}</title></rect>
+          <text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" class="trend-axis">${r.date.slice(5)}</text>`);
       }
       const h = Math.max(2, ((r.kcal / maxVal) * ih));
-      return `<rect x="${(cx - bw / 2).toFixed(1)}" y="${(T + ih - h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="var(--accent3)"><title>${r.date} ${r.count}次 ${r.min}分钟${r.km > 0 ? ` ${r.km}km` : ''} ~${r.kcal}kcal</title></rect>
+      return wrap(`<rect x="${(cx - bw / 2).toFixed(1)}" y="${(T + ih - h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="var(--accent3)"><title>${r.date} ${r.count}次 ${r.min}分钟${r.km > 0 ? ` ${r.km}km` : ''} ~${r.kcal}kcal</title></rect>
         <text x="${cx.toFixed(1)}" y="${(T + ih - h - 4).toFixed(1)}" text-anchor="middle" class="trend-val">${Math.round(r.kcal)}</text>
-        <text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" class="trend-axis">${r.date.slice(5)}</text>`;
+        <text x="${cx.toFixed(1)}" y="${H - 6}" text-anchor="middle" class="trend-axis">${r.date.slice(5)}</text>`);
     }).join('');
     const totalKcal = rows.reduce((s, r) => s + r.kcal, 0);
     const totalKm = Math.round(rows.reduce((s, r) => s + r.km, 0) * 10) / 10;
@@ -499,14 +538,13 @@ export class StatsManager {
     const wt = weights.filter((w) => w.date >= start && w.date <= endDate);
     const calStr = cal.map((c) => `${c.date}：约${c.total !== null ? Math.round(c.total) : '?'}kcal${c.meals.length ? `（${c.meals.join('、')}）` : ''}`).join('\n') || '（无记录）';
     const wtStr = wt.map((w) => `${w.date}：${w.weight}kg`).join('\n') || '（无记录）';
-    const mDays = cal.filter((c) => c.protein != null || c.carbs != null || c.fat != null);
-    let macroStr;
-    if (mDays.length > 0) {
-      const avg = (k) => Math.round(mDays.reduce((s, c) => s + (c[k] || 0), 0) / mDays.length);
-      macroStr = `日均 蛋白质~${avg('protein')}g / 碳水~${avg('carbs')}g / 脂肪~${avg('fat')}g（${mDays.length}/7 天有营养记录）`;
-    } else {
-      macroStr = '（无营养素记录）';
-    }
+    const averages = StatsManager.nutritionAverages(cal);
+    const macroStr = Object.values(averages).some(value => value.days)
+      ? Object.entries(NUTRIENTS).map(([key, [label]]) => {
+        const { average, days } = averages[key];
+        return days ? `- ${label}日均约 ${average}g · 有记录 ${days}/7 天` : `- ${label}未记录`;
+      }).join('\n')
+      : '（无营养素记录）';
     return `## 近 7 天热量摄入
 ${calStr}
 

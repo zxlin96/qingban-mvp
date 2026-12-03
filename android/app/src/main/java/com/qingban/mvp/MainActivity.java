@@ -3,7 +3,7 @@ package com.qingban.mvp;
 import android.os.Bundle;
 import android.view.View;
 import android.view.ViewGroup;
-import android.webkit.WebView;
+import androidx.activity.OnBackPressedCallback;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowInsetsCompat;
@@ -24,8 +24,23 @@ public class MainActivity extends BridgeActivity {
   public void onCreate(Bundle savedInstanceState) {
     super.onCreate(savedInstanceState);
     View content = findViewById(android.R.id.content);
-    View web = content instanceof ViewGroup ? findWebView((ViewGroup) content) : null;
+    CapacitorWebView web = content instanceof ViewGroup ? findWebView((ViewGroup) content) : null;
     if (web == null) return;
+    getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+      @Override
+      public void handleOnBackPressed() {
+        if (web.canGoBack()) {
+          web.goBack();
+          return;
+        }
+        setEnabled(false);
+        try {
+          getOnBackPressedDispatcher().onBackPressed();
+        } finally {
+          setEnabled(true);
+        }
+      }
+    });
     ViewCompat.setOnApplyWindowInsetsListener(web, (v, windowInsets) -> {
       Insets bars = windowInsets.getInsets(
           WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());

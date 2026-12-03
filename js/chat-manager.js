@@ -162,8 +162,10 @@ export class ChatManager {
   }
 
   // 添加助手消息
-  addAssistantMessage(content) {
-    this.history.push({ role: 'assistant', content });
+  addAssistantMessage(content, nutritionProgress = null) {
+    const message = { role: 'assistant', content };
+    if (nutritionProgress?.length) message._nutritionProgress = nutritionProgress;
+    this.history.push(message);
     this.saveHistory();
   }
 

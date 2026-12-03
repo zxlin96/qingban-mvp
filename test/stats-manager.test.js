@@ -415,9 +415,8 @@ describe('宏量图表与周报数据段', () => {
       '2026-10-20',
       '2026-10-19：无奶制品（钙）\n2026-10-20：无深海鱼（omega-3）'
     );
-    assert.ok(section.includes('蛋白质~60g'));
-    assert.ok(section.includes('碳水~140g'));
-    assert.ok(section.includes('2/7 天有营养记录'));
+    assert.ok(section.includes('蛋白质日均约 60g · 有记录 2/7 天'));
+    assert.ok(section.includes('碳水日均约 140g · 有记录 2/7 天'));
     assert.ok(section.includes('无奶制品（钙）'));
     assert.ok(section.includes('无深海鱼（omega-3）'));
   });
@@ -542,7 +541,7 @@ describe('getDailyStats 合并双写数据', () => {
     return fm;
   }
 
-  test('双写数据参与统计：total 优先、无 diet 文件日期补齐、体重补齐', async () => {
+  test('日志明确日汇总优先，结构化数据补齐缺少的日期和体重', async () => {
     const fm = makeFm({
       'BODY_METRICS.md': '| 08-20 | 79.5 | - |',
       'diet/2026-09-17.md': '## 早餐\n- 估算热量: ~400 kcal\n\n## 当日汇总\n- 总估算热量: ~400 kcal',
@@ -556,7 +555,7 @@ describe('getDailyStats 合并双写数据', () => {
 
     const s = await sm.getDailyStats(); // manual updatedAt 变化 → 签名变化 → 重建
     const d17 = s.calories.find((c) => c.date === '2026-09-17');
-    assert.equal(d17.total, 1200, '双写 total 优先于 MD 解析');
+    assert.equal(d17.total, 400, '日志中明确的整日汇总优先');
     assert.deepEqual(d17.meals.sort(), ['午餐', '早餐']);
 
     const d18 = s.calories.find((c) => c.date === '2026-09-18');

@@ -6,12 +6,16 @@ export function escapeHtml(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
-export function mdToHtml(md) {
-  if (!md || !md.trim()) return '<p class="md-empty">（文件为空）</p>';
-  const inline = (s) => escapeHtml(s)
+export function renderInlineMarkdown(text) {
+  return escapeHtml(text)
     .replace(/`([^`]+)`/g, '<code>$1</code>')
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
     .replace(/\*([^*\s][^*]*)\*/g, '<em>$1</em>');
+}
+
+export function mdToHtml(md) {
+  if (!md || !md.trim()) return '<p class="md-empty">（文件为空）</p>';
+  const inline = renderInlineMarkdown;
 
   let body = md;
   let meta = '';
