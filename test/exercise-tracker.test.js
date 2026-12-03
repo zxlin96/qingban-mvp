@@ -164,6 +164,34 @@ describe('ExerciseTracker 秒表流程', () => {
     assert.equal(r.gpsReason, 'no_provider');
   });
 
+  test('浏览器异步拒绝定位后，保留当前计时并取消 GPS 状态', async () => {
+    const { tracker } = newTracker();
+    let deny;
+    tracker._getGeoProvider = () => ({
+      kind: 'web', api: { watchPosition: (_, onError) => { deny = onError; return 1; } }
+    });
+    const result = await tracker.start({ name: '饭后快走', typeKey: 'walk', gps: true });
+    assert.equal(result.gpsActive, true);
+    await new Promise(resolve => {
+      tracker.onPermissionDenied = resolve;
+      deny({ code: 1 });
+    });
+    const running = await tracker.getRunning();
+    assert.equal(running.startTs, result.state.startTs);
+    assert.equal(running.gpsEnabled, false);
+    assert.equal(running.gpsReason, 'permission_denied');
+  });
+
+  test('原生定位精确和粗略权限均被拒绝时仅计时', async () => {
+    const { tracker } = newTracker();
+    tracker._getGeoProvider = () => ({
+      kind: 'native', api: { requestPermissions: async () => ({ location: 'denied', coarseLocation: 'denied' }) }
+    });
+    const result = await tracker.start({ name: '快走', typeKey: 'walk', gps: true });
+    assert.equal(result.gpsActive, false);
+    assert.equal(result.gpsReason, 'permission_denied');
+  });
+
   test('_ingestFix 增量累计与 accumulatePath 口径一致', () => {
     const { tracker } = newTracker();
     const now = Date.now();

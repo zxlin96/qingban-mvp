@@ -3,6 +3,7 @@ import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { mockFm } from './helpers.mjs';
 import { ExerciseManager } from '../js/exercise-manager.js';
+import { relatedTraining } from '../js/experience-memory.js';
 
 function newEM(initial = {}) {
   const fm = mockFm(initial);
@@ -37,6 +38,87 @@ describe('matchType', () => {
   test('空文本回退 other', () => {
     assert.equal(ExerciseManager.matchType('').typeKey, 'other');
     assert.equal(ExerciseManager.matchType(null).typeKey, 'other');
+  });
+});
+
+describe('力量训练与进步', () => {
+  const draftInput = draft => ({ ...draft, draftId: draft.id, weightKg: 70 });
+
+  test('草稿可续记，重复提交整场只保存一次，保留自重与未知负重的区别', async () => {
+    const { fm, em } = newEM();
+    const draft = await em.startStrengthDraft();
+    draft.exercises.push({ name: '深蹲', sets: [{ reps: '10', loadKg: '0' }, { reps: '8', loadKg: '' }, { reps: '', loadKg: '' }] });
+    assert.equal(await em.storeStrengthDraft(draft.id, draft), true);
+    const restarted = new ExerciseManager(fm);
+    assert.deepEqual(await restarted.startStrengthDraft(), draft);
+    const results = await Promise.all([
+      em.addRecord(draftInput(draft)), restarted.addRecord(draftInput(draft))
+    ]);
+    assert.equal(results.filter(result => result.created).length, 1);
+    assert.equal(await em.getStrengthDraft(), null);
+    assert.equal(await em.storeStrengthDraft(draft.id, draft), false);
+    const week = await em.getWeekSummary();
+    assert.equal(week.count, 1);
+    assert.equal(week.activeDays, 1);
+    assert.equal(week.timedCount, 0);
+    assert.equal(week.estimatedCount, 0);
+    const [record] = await em.getHistory();
+    assert.equal(record.kcal, null);
+    assert.equal(record.durationMin, null);
+    assert.deepEqual(record.exercises[0].sets, [{ reps: 10, loadKg: 0 }, { reps: 8, loadKg: null }]);
+    const path = `exercise/${today}.md`;
+    assert.match(relatedTraining(path, fm.files.get(path), 'leg').content, /深蹲 · 2 组/);
+    assert.equal(relatedTraining(path, fm.files.get(path), 'chest'), null);
+  });
+
+  test('空草稿、无次数的负重及小数次数不会生成记录，草稿可继续改', async () => {
+    const { em } = newEM();
+    const draft = await em.startStrengthDraft();
+    await assert.rejects(em.addRecord(draftInput(draft)), /至少记录一组/);
+    for (const reps of ['', '4.5']) {
+      draft.exercises = [{ name: '深蹲', sets: [{ reps, loadKg: '15' }] }];
+      await assert.rejects(em.addRecord(draftInput(draft)), /次数须为正整数/);
+    }
+    assert.equal((await em.getStrengthDraft()).id, draft.id);
+    assert.deepEqual(await em.getHistory(), []);
+  });
+
+  test('旧健身记录可继续读取，编辑补录日期会重建新旧两天的日志', async () => {
+    const oldDate = '2026-11-20';
+    const newDate = '2026-11-21';
+    const { fm, em } = newEM();
+    const original = await em.addRecord({ name: '健身房', typeKey: 'gym', durationMin: 25, date: oldDate, weightKg: 70 });
+    const legacy = await em.addRecord({ name: '运动', typeKey: 'other', durationMin: 15, date: oldDate });
+    const moved = await em.updateRecord(original.record.id, { date: newDate, durationMin: 45, weightKg: 88 });
+    assert.equal(moved.weightKg, 70);
+    assert.equal(moved.kcal, 263);
+    assert.equal(moved.exercises, undefined);
+    assert.deepEqual((await em.getRecordsByDate(oldDate)).map(record => record.id), [legacy.record.id]);
+    assert.doesNotMatch(fm.files.get(`exercise/${oldDate}.md`), /健身房/);
+    assert.match(fm.files.get(`exercise/${newDate}.md`), /45 分钟/);
+    await em.deleteRecord(moved.id);
+    assert.equal(fm.files.has(`exercise/${newDate}.md`), false);
+  });
+
+  test('按动作身份比较最近两场，跑步配速按已测距离和对应时长计算', async () => {
+    const { em } = newEM();
+    await em.addRecord({ typeKey: 'run', durationMin: 30, distanceKm: 5, date: '2026-11-20' });
+    await em.addRecord({ typeKey: 'run', durationMin: 12, distanceKm: 2.5, date: '2026-11-21' });
+    await em.addRecord({ typeKey: 'run', durationMin: 60, date: '2026-11-21' });
+    for (const [day, loadKg] of [[18, 70], [19, 52.5], [20, 60]]) {
+      await em.addRecord({ date: `2026-11-${day}`, exercises: [
+        { name: '深蹲', libraryId: 'squat', sets: [{ reps: 8, loadKg }] },
+        { name: '  Ａ  蹲  ', sets: [{ reps: 6, loadKg: 0 }] }
+      ] });
+    }
+    const result = ExerciseManager.buildProgress(await em.getHistory());
+    assert.equal(result.activities[0].count, 3);
+    assert.equal(result.activities[0].totalKm, 7.5);
+    assert.equal(result.activities[0].totalMin, 102);
+    assert.equal(result.activities[0].pace, '5:36 分/公里');
+    assert.deepEqual(result.strength[0].recent.map(row => row.sets[0].loadKg), [60, 52.5]);
+    assert.equal(result.strength[0].maxLoadKg, 70);
+    assert.equal(result.strength[1].maxLoadKg, null);
   });
 });
 

@@ -407,7 +407,7 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
         type: 'function',
         function: {
           name: 'ask_user',
-          description: '向用户提出问题并提供可选选项。当需要用户确认、选择或补充信息时使用。会在底部弹出选择面板，用户可以点击预设选项或自行输入。适用于：需要确认饮食细节、询问运动情况、让用户选择建议方案等场景。',
+          description: '需要确认、选择或补充信息时，在当前回复下方提问。用户可以点选或自行输入。问题直接交给工具展示。',
           parameters: {
             type: 'object',
             properties: {
@@ -555,7 +555,7 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
         type: 'function',
         function: {
           name: 'get_exercise_status',
-          description: '查询运动记录状态：当日记录明细与消耗估算、近 7 天运动汇总（次数/时长/距离/消耗）。用户问运动情况/最近动了几次/今天消耗了多少时调用。',
+          description: '查询当日运动记录（含已记录的力量动作、每组次数和负重）及近 7 天汇总。时长、距离、负重或消耗为 null 表示缺少该项，组负重为 0 表示自重。用户问运动情况/最近动了几次/今天消耗了多少时调用。',
           parameters: {
             type: 'object',
             properties: {
@@ -782,15 +782,17 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
           break;
         }
 
-        case 'ask_user':
+        case 'ask_user': {
           // 通过回调向用户提问，等待用户选择或输入
-          if (this.onAskUser) {
-            result = await this.onAskUser(args.question, args.options || [], args.allowCustom !== false);
+          const askUser = context?.onAskUser || this.onAskUser;
+          if (askUser) {
+            result = await askUser(args.question, args.options || [], args.allowCustom !== false);
           } else {
             result = '用户交互回调未注册';
           }
           displayName = `ask_user("${args.question.substring(0, 30)}...")`;
           break;
+        }
 
         case 'send_notification':
           // 通过回调发送通知
@@ -874,9 +876,13 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
             result = JSON.stringify(exerciseStatusResult);
             if (estimateTokens(result) > TOOL_PAGE_BUDGET && exerciseStatusResult.today?.records) {
               const { records, ...today } = exerciseStatusResult.today;
+              const preview = records.slice(0, 4).map(({ exercises, ...record }) => ({
+                ...record,
+                actions: exercises?.slice(0, 3).map(({ name, sets }) => ({ name: name.slice(0, 32), setCount: sets.length }))
+              }));
               result = JSON.stringify({
                 ...exerciseStatusResult,
-                today: { ...today, records: records.slice(0, 4), detailPath: 'exercise/' + exerciseStatusResult.date + '.md' },
+                today: { ...today, records: preview, detailPath: 'exercise/' + exerciseStatusResult.date + '.md' },
               });
             }
           } else {
@@ -1233,6 +1239,7 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
 
     for (let round = 0; round < this.maxToolRounds; round++) {
       // 调用流式接口（带 try-catch 防止网络错误直接中断）
+      const roundTextStart = finalContent.length;
       const requestMessages = this._toolBudgetMessages(messages);
       const trace = this._trackRound(requestMessages, tools);
       let response;
@@ -1272,7 +1279,7 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
       if (response.stop_reason === 'error') {
         console.warn('[LLMService] 检测到流式中断，返回部分内容');
         return {
-          content: response.content || finalContent,
+          content: response.content ? finalContent.slice(0, roundTextStart) + response.content : finalContent,
           toolCalls: this.toolCallLog,
           model: response.model || this._lastModel || 'unknown',
           usage: this._lastUsage

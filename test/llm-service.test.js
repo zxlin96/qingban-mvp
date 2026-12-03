@@ -155,6 +155,48 @@ describe('executeTool 工具执行', () => {
     const r = await svc.executeTool(toolCall('ask_user', { question: '吃了吗', options: ['吃了', '没吃'] }, 'ak1'));
     assert.equal(r.content, '用户选了:吃了吗|吃了');
   });
+
+  test('流式追问使用本轮回调，在收到选择后继续并保留前文', async () => {
+    const { svc } = newSvc();
+    let release;
+    let questionIsShown;
+    const shown = new Promise(resolve => { questionIsShown = resolve; });
+    const texts = [];
+    let sends = 0;
+    svc.onAskUser = () => assert.fail('本轮提供的回调应优先');
+    svc.llm = {
+      async chatStream(messages, tools, context, onChunk) {
+        sends++;
+        if (sends === 1) {
+          onChunk('先保留这段说明。');
+          return { content: '先保留这段说明。', tool_calls: [
+            toolCall('ask_user', { question: '份量是多少？', options: ['半碗', '一碗'] }, 'portion'),
+          ] };
+        }
+        assert.equal(messages.at(-1).content, '半碗');
+        assert.equal(messages.at(-1).tool_call_id, 'portion');
+        onChunk('按半碗继续。');
+        return { content: '按半碗继续。\n\n网络中断，可点击重试。', stop_reason: 'error' };
+      },
+    };
+    const result = svc.chatStream('记录午餐', [], {
+      currentDate: '2026-12-03',
+      onAskUser(question, options, allowCustom) {
+        assert.equal(question, '份量是多少？');
+        assert.deepEqual(options, ['半碗', '一碗']);
+        assert.equal(allowCustom, true);
+        return new Promise(resolve => {
+          release = resolve;
+          questionIsShown();
+        });
+      },
+    }, (_chunk, full) => texts.push(full));
+    await shown;
+    assert.equal(sends, 1);
+    assert.deepEqual(texts, ['先保留这段说明。']);
+    release('半碗');
+    assert.equal((await result).content, '先保留这段说明。按半碗继续。\n\n网络中断，可点击重试。');
+  });
 });
 
 describe('chat() 主流程（Function Calling 循环 + 响应缓存）', () => {

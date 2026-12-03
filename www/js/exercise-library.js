@@ -28,6 +28,19 @@ const CATEGORY_ZH = {
 const FORCE_ZH = { 'push': '推', 'pull': '拉', 'static': '静态' };
 const MECHANIC_ZH = { 'compound': '复合动作', 'isolation': '孤立动作' };
 
+const COMMON_ACTION_NAMES = {
+  Barbell_Squat: ['杠铃深蹲', '深蹲'],
+  Bodyweight_Squat: ['徒手深蹲', '自重深蹲'],
+  'Barbell_Bench_Press_-_Medium_Grip': ['杠铃卧推', '卧推'],
+  Barbell_Deadlift: ['杠铃硬拉', '硬拉'],
+  Leg_Press: ['腿举'],
+  Pushups: ['俯卧撑'],
+  Pullups: ['引体向上', '引体'],
+  Wide_Grip_Lat_Pulldown: ['宽握高位下拉', '高位下拉'],
+  Seated_Cable_Rows: ['坐姿绳索划船', '坐姿划船'],
+  Side_Lateral_Raise: ['哑铃侧平举', '侧平举']
+};
+
 // ===== 中文别名 → 英文检索词（用户/AI 用中文查询时映射）=====
 const ZH_ALIASES = {
   '深蹲': ['squat'], '徒手深蹲': ['bodyweight squat', 'squat'], '卧推': ['bench press'],
@@ -106,7 +119,7 @@ export class ExerciseLibrary {
       if (filterLevel && e.level !== filterLevel) continue;
       if (filterCat && e.category !== filterCat) continue;
 
-      let score = 0;
+      let score = COMMON_ACTION_NAMES[e.id]?.includes(q) ? 20 : 0;
       if (terms.length === 0) {
         score = 1; // 纯筛选模式
       } else {
@@ -180,6 +193,7 @@ export class ExerciseLibrary {
     return {
       id: e.id,
       name: e.name,
+      displayName: COMMON_ACTION_NAMES[e.id]?.[0] || e.name,
       equipmentZh: _eqZh(e.equipment),
       musclesZh: e.primaryMuscles.map(_muscleZh),
       levelZh: LEVEL_ZH[e.level] || e.level || '',

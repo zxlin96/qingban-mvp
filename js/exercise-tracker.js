@@ -19,6 +19,7 @@ export class ExerciseTracker {
     this._distanceM = 0;       // 内存累计距离（持久化节流到 state 文件）
     this._fixes = 0;           // 被接受的定位点数
     this._lastPersistTs = 0;
+    this.onPermissionDenied = null;
     this.onTick = null;        // (snapshot) => {} — 定位点更新时回调（非秒表秒级 tick，秒级 tick 由 UI 自驱动）
   }
 
@@ -95,12 +96,23 @@ export class ExerciseTracker {
       fixes: 0,
       updatedAt: new Date().toISOString()
     };
+    let saving = false;
     if (gps) {
-      const gpsState = await this._startGps(typeKey);
-      state.gpsEnabled = gpsState.active;
-      if (!gpsState.active) state.gpsReason = gpsState.reason;
+      const onDenied = () => {
+        if (state.gpsReason === 'permission_denied') return;
+        state.gpsEnabled = false;
+        state.gpsReason = 'permission_denied';
+        if (saving) this._recordGpsDenial(state.startTs).catch(console.warn);
+      };
+      const gpsState = await this._startGps(typeKey, onDenied);
+      if (!state.gpsReason) {
+        state.gpsEnabled = gpsState.active;
+        if (!gpsState.active) state.gpsReason = gpsState.reason;
+      }
     }
-    await this._saveState(state);
+    const pendingWrite = this._saveState(state);
+    saving = true;
+    await pendingWrite;
     return { started: true, gpsActive: state.gpsEnabled, gpsReason: state.gpsReason || null, state };
   }
 
@@ -158,13 +170,15 @@ export class ExerciseTracker {
     return null;
   }
 
-  async _startGps(typeKey) {
+  async _startGps(typeKey, onDenied) {
     const provider = this._getGeoProvider();
     if (!provider) return { active: false, reason: 'no_provider' };
     try {
       // APK：显式请求定位权限（触发系统授权框）；浏览器授权框由 watchPosition 自带
       if (provider.kind === 'native' && provider.api.requestPermissions) {
-        await provider.api.requestPermissions({ permissions: ['location', 'coarseLocation'] });
+        const permission = await provider.api.requestPermissions({ permissions: ['location', 'coarseLocation'] });
+        const statuses = [permission?.location, permission?.coarseLocation];
+        if (statuses.includes('denied') && !statuses.includes('granted')) return { active: false, reason: 'permission_denied' };
       }
     } catch (e) {
       return { active: false, reason: 'permission_denied' };
@@ -183,7 +197,7 @@ export class ExerciseTracker {
       } else {
         this._watchId = provider.api.watchPosition(
           (pos) => this._onFix({ lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: pos.coords.accuracy ?? 999, ts: pos.timestamp || Date.now() }),
-          () => { /* 定位失败静默：单次丢点不影响后续 */ },
+          error => { if (error?.code === 1) onDenied(); },
           { enableHighAccuracy: true, maximumAge: 2000, timeout: 8000 }
         );
       }
@@ -197,6 +211,15 @@ export class ExerciseTracker {
   _maxKmhByType(typeKey) {
     // 超速过滤阈值随运动类型：骑行允许到 60，其他按 30 兜底
     return typeKey === 'cycle' ? 60 : 30;
+  }
+
+  async _recordGpsDenial(startTs) {
+    const writes = await this.fm.updateFiles([TIMER_PATH], current => {
+      const state = JSON.parse(current[TIMER_PATH]);
+      if (state?.startTs !== startTs || !state.active) return {};
+      return { [TIMER_PATH]: JSON.stringify({ ...state, gpsEnabled: false, gpsReason: 'permission_denied' }) };
+    });
+    if (Object.hasOwn(writes, TIMER_PATH)) this.onPermissionDenied?.();
   }
 
   // 单点增量判定（与 accumulatePath 同一套 acceptSegment 规则）

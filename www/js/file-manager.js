@@ -155,7 +155,7 @@ export class FileManager {
 
   _getClaudeMd() {
     return `---
-version: 29
+version: 30
 ---
 
 # 轻伴 AI 角色指令
@@ -255,7 +255,7 @@ date: YYYY-MM-DD
 并在更新日志中标注"习惯变化"以便追踪趋势。
 
 ## 使用 ask_user 工具向用户提问（重要）
-需要用户确认、选择或补充细节时，**优先用 ask_user 工具**（底部弹窗快速点选），不要在回复中直接提问。
+需要用户确认、选择或补充细节时，**优先用 ask_user 工具**（会接在当前回复下方），问题正文交给工具展示即可。
 - 选项要具体（"跑步"而非"有氧运动"），3-5 个为宜；allowCustom 默认 true，让用户总能自行输入
 - 一次只问一个最关键的问题；拿到回答后继续完成记录或建议，不要只说"好的"
 - 示例：说"运动了"没说类型 → ask_user("做了什么运动？", ["跑步", "快走", "健身", "游泳"])；吃牛排没说份量 → ask_user("大概多少克？", ["约100g", "约150g", "约200g"])
@@ -604,7 +604,7 @@ version: 4
     });
   }
 
-  // 读取及合并同一批文件，调用方的更新函数须同步完成。
+  // 读取及合并同一批文件，调用方的更新函数须同步完成。返回 null 的路径会被删除。
   async updateFiles(paths, update) {
     return new Promise((resolve, reject) => {
       const store = this._tx('readwrite');
@@ -624,7 +624,8 @@ version: 4
             writes = update(current);
             const updatedAt = new Date().toISOString();
             for (const [key, content] of Object.entries(writes)) {
-              store.put({ path: key, content, updatedAt });
+              if (content === null) store.delete(key);
+              else store.put({ path: key, content, updatedAt });
             }
           } catch (err) {
             error = err;

@@ -12,9 +12,9 @@ const THIRD_PARTY = /(?:朋友|家人|同事|别人|他|她)(?:说|告诉我|提
 const EATING_CORRECTION = /(?:更正|说错了|其实|刚才算错).{0,12}(?:没(?:有)?|并未|不算).{0,4}(?:吃多|吃撑|暴食|过量)/;
 const QUESTION_END = /(?:[？?]|怎么办|怎么做|怎么安排|怎么样|可以吗|会怎样|吗)[。！!]*$/;
 const BODY_AREAS = {
-  leg: { user: /腿|大腿|小腿|臀|股四头|腘绳/, training: /练腿|腿部|下肢|大腿|小腿|股四头|腘绳|臀桥|臀推|深蹲|硬拉|箭步蹲|弓步蹲|腿举|提踵/ },
-  arm: { user: /胳膊|手臂|肱二头|肱三头/, training: /手臂|二头|三头|弯举|臂屈伸/ },
-  back: { user: /背|肩胛/, training: /练背|背部|划船|下拉|引体向上/ },
+  leg: { user: /腿|大腿|小腿|臀|股四头|腘绳/, training: /练腿|腿部|下肢|大腿|小腿|股四头|腘绳|臀部|臀桥|臀推|深蹲|硬拉|箭步蹲|弓步蹲|腿举|提踵/ },
+  arm: { user: /胳膊|手臂|肱二头|肱三头/, training: /手臂|二头|三头|前臂|弯举|臂屈伸/ },
+  back: { user: /背|肩胛/, training: /练背|背部|下背|背阔肌|划船|下拉|引体向上/ },
   chest: { user: /胸|胸肌/, training: /练胸|胸部|卧推|飞鸟|俯卧撑/ },
 };
 
@@ -194,9 +194,13 @@ export function relatedTraining(path, content, area) {
   const matches = sections.length
     ? sections.map(section => {
       const [title, ...details] = section.trim().split('\n');
-      if (/^当日汇总/.test(title) || !pattern.test(title + ' ' + details.filter(line => /类型|备注/.test(line)).join(' '))) return '';
-      const duration = details.find(line => /^- 时长[：:]/.test(line));
-      return evidenceText([title, duration].filter(Boolean).join(' · '));
+      if (/^当日汇总/.test(title)) return '';
+      const actions = details.filter(line => /^- 动作[：:]/.test(line) && pattern.test(line));
+      const labels = details.filter(line => /^- (类型|备注)[：:]/.test(line));
+      if (!actions.length && !pattern.test([title, ...labels].join(' '))) return '';
+      const duration = details.find(line => /^- 时长[：:] \d/.test(line));
+      const actionExcerpts = actions.slice(0, 3).map(line => line.split(' · ').slice(0, 2).join(' · '));
+      return evidenceText([title, duration, ...actionExcerpts].filter(Boolean).join(' · '));
     }).filter(Boolean)
     : splitStatements(content).filter(line => pattern.test(line));
   if (!matches.length) return null;

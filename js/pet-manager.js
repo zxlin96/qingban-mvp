@@ -237,7 +237,6 @@ export class PetManager {
       behavior: this._freshBehavior(today),
       travel: this._freshTravel(),
       diary: null, // 今日心声 { date, text }（v3.25.0 LLM 生成，宁缺毋滥）
-      hideFloat: false,
       log: []
     };
     this._addLog(state, 'birth', `${def.icon} ${state.name}（${def.label}）来到你身边啦`);
@@ -943,7 +942,7 @@ export class PetManager {
     return { success: true, message: `做好了${full.icon} ${full.name}×1，已放进背包`, item: full, state };
   }
 
-  // ===== 给 AI / 悬浮球的摘要 =====
+  // ===== 给 AI 的摘要 =====
 
   // 一行摘要（实例版，背包里的动态物品名可解析）：球球（🐤小鸡 Lv.3）饱食70 清洁55 心情80 健康100 | 轻币120 | 背包: 苹果×2（旅行状态非 home 时追加旅行段）
   async summaryLine() {

@@ -247,7 +247,7 @@
     </div>
     <!-- 输入框上方快捷入口：运动/宠物/修仙（v3.29.1 自顶栏下移，原蓝牙称重入口移除，称重在菜单「蓝牙体脂秤」） -->
     <div id="chatQuickBar" style="display:flex;gap:8px;flex-wrap:wrap;padding:0 14px 6px;">
-      <button class="btn" id="quickExerciseBtn" title="运动 — 计时/测距/消耗记录" style="display:inline-flex;align-items:center;gap:6px;padding:5px 14px;font-size:12.5px;border-radius:999px;">
+      <button class="btn" id="quickExerciseBtn" title="运动记录与进步" style="display:inline-flex;align-items:center;gap:6px;padding:5px 14px;font-size:12.5px;border-radius:999px;">
         <svg class="ico" style="width:14px;height:14px;"><use href="#icon-runner"/></svg>
         运动
       </button>
@@ -780,24 +780,6 @@
 <script src="js/settings.js"></script>
 <script type="module" src="js/app.js"></script>
 
-<!-- Ask User 底部弹窗 — 大模型通过 ask_user 工具触发 -->
-<div class="ask-user-overlay" id="askUserOverlay" style="display:none;">
-  <div class="ask-user-panel" id="askUserPanel">
-    <div class="ask-user-header">
-      <span class="ask-user-icon">💬</span>
-      <span class="ask-user-title" id="askUserQuestion">问题加载中...</span>
-      <button class="ask-user-close" id="askUserClose" title="跳过">×</button>
-    </div>
-    <div class="ask-user-options" id="askUserOptions">
-      <!-- 选项按钮动态生成 -->
-    </div>
-    <div class="ask-user-custom" id="askUserCustom">
-      <input type="text" id="askUserInput" class="ask-user-input" placeholder="以上选项都不合适？输入你的回答...">
-      <button class="btn accent ask-user-submit" id="askUserSubmit">发送</button>
-    </div>
-  </div>
-</div>
-
 <!-- 通用进度遮罩 — 长时间操作时显示 -->
 <div class="task-progress-overlay" id="taskProgressOverlay" style="display:none;">
   <div class="task-progress-modal">
@@ -815,12 +797,6 @@
 
 <!-- 通知横幅 — 大模型通过 send_notification 工具触发，从顶部滑入 -->
 <div class="notif-banner-container" id="notifBannerContainer"></div>
-
-<!-- 宠物悬浮球 — 常驻陪伴入口（表情随状态变化，点击开宠物面板） -->
-<div class="pet-float-ball" id="petFloatBall" style="display:none;" title="宠物">
-  <span class="pet-float-emoji" id="petFloatEmoji">🐤</span>
-  <span class="pet-float-dot" id="petFloatDot"></span>
-</div>
 
 <!-- 宠物面板 — 形象舞台/四维状态/互动/轻币商店/成长日志（v3.23.0） -->
 <div class="habit-overlay" id="petOverlay" style="display:none;">
@@ -864,21 +840,27 @@
         <button class="btn icon-btn" id="closeExercise" title="关闭"><svg class="ico"><use href="#icon-close"/></svg></button>
       </div>
     </div>
-    <div class="habit-overview">
-      <div class="habit-summary" id="exerciseSummary">加载中...</div>
-    </div>
-    <div class="exercise-cards">
+    <div class="exercise-feedback" id="exerciseFeedback" role="status" hidden></div>
+    <div class="exercise-cards" id="exerciseHome">
+      <div class="exercise-start-actions">
+        <button class="btn accent" id="exerciseStrengthStart" type="button">开始力量训练</button>
+        <button class="btn" id="exerciseManualAdd" type="button">补录训练</button>
+      </div>
+      <p id="exerciseDraftSummary" class="exercise-secondary" hidden></p>
       <div class="exercise-timer-card" id="exerciseTimerCard"></div>
       <div class="exercise-section-title">⚡ 快捷记录</div>
       <div id="exerciseQuickArea"></div>
-      <div class="exercise-section-title">📋 最近 7 天</div>
-      <div id="exerciseHistory"></div>
-      <div class="exercise-empty" id="exerciseEmpty" style="display:none;">
-        <div class="habit-empty-icon">🏃</div>
-        <div>还没有运动记录<br>点上方常用运动一键记录，或开始计时</div>
+      <div class="exercise-section-title">历史与进步</div>
+      <div class="exercise-filter-row">
+        <label>时间范围<select class="settings-input" id="exerciseHistoryDays">
+          <option value="7">近 7 天</option><option value="30">近 30 天</option><option value="all">全部</option>
+        </select></label>
+        <label>运动类型<select class="settings-input" id="exerciseHistoryType"></select></label>
       </div>
-      <div class="exercise-week-stat" id="exerciseWeekStat" style="display:none;"></div>
+      <div id="exerciseProgress"></div>
+      <div id="exerciseHistory"></div>
     </div>
+    <div class="exercise-cards" id="exerciseEditor" hidden></div>
   </div>
 </div>
 

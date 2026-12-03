@@ -27,7 +27,10 @@ export function mockFm(initial = {}) {
     },
     updateFiles: async (paths, update) => {
       const writes = update(Object.fromEntries(paths.map(p => [p, files.get(p) ?? null])));
-      for (const [path, content] of Object.entries(writes)) files.set(path, content);
+      for (const [path, content] of Object.entries(writes)) {
+        if (content === null) files.delete(path);
+        else files.set(path, content);
+      }
       return writes;
     },
     searchFiles: async () => [],

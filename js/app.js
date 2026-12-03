@@ -3,7 +3,7 @@
 
 // ===== 版本号 =====
 // 每次发布修改版本号，App 启动时显示在顶栏，点击可查看 CHANGELOG
-const APP_VERSION = '3.33.0';
+const APP_VERSION = '3.34.1';
 const APP_VERSION_DATE = '2026-12-03';
 // 暴露版本到全局：启动诊断横幅据此判断新包是否真的加载到了最新代码
 window.__qbVersion = APP_VERSION;
@@ -14,6 +14,32 @@ const ROLLOVER_PENDING_KEY = '.meta/rollover-pending.json';
 const DRAFT_KEY = '.meta/daily-draft.json';
 
 const CHANGELOG = [
+  {
+    ver: '3.34.1', date: '2026-12-03',
+    items: [
+      '移除聊天页宠物悬浮球和对应开关，顶栏宠物入口继续可用'
+    ]
+  },
+  {
+    ver: '3.34.0', date: '2026-12-03',
+    items: [
+      '新增力量训练逐组记录，支持动作库、自定义动作、草稿续记和训练后补录',
+      '运动历史支持筛选、编辑和删除，新增同动作进步对比及按运动类型汇总距离和配速',
+      '运动日志保留动作和组次，轻伴可按当前话题回忆相关训练'
+    ]
+  },
+  {
+    ver: '3.33.2', date: '2026-12-03',
+    items: [
+      '修复追问等待超过 180 秒误报超时：等待用户作答期间暂停请求看门狗，回答后由下一次模型请求重新计时'
+    ]
+  },
+  {
+    ver: '3.33.1', date: '2026-12-03',
+    items: [
+      '修复流式追问遮挡前文：问题与选项在聊天内显示，作答后保留选择并接续回复，自定义输入由用户点按打开'
+    ]
+  },
   {
     ver: '3.33.0', date: '2026-12-03',
     items: [
@@ -705,6 +731,7 @@ import { BackupManager } from './backup-manager.js';
 import { SettlementGate } from './settlement-gate.js';
 import { StatsManager } from './stats-manager.js';
 import { ExerciseManager } from './exercise-manager.js';
+import { ExercisePanel } from './exercise-panel.js';
 import { ExerciseTracker } from './exercise-tracker.js';
 import { ExerciseLibrary } from './exercise-library.js';
 import { ScaleManager, recordBodyMeasurement, parseProfileMd, AfuB1, scaleLog, getScaleLog } from './scale-manager.js';
@@ -737,7 +764,6 @@ class App {
     this._cultSetupRoot = null; // 踏入仙途引导：当前选中的灵根
     this.isProcessing = false;
     this.pendingPhotos = []; // 支持多张照片
-    this._askUserResolve = null; // ask_user 工具的 Promise resolve
     this.sampleFoods = [
       { label: '午餐', icon: 'icon-sun', text: '这是今天的午餐', color: '#f0a070' },
       { label: '早餐', icon: 'icon-sun', text: '拍了今天的早餐', color: '#6ee7a3' },
@@ -871,7 +897,6 @@ class App {
     window.__qbStage = 'bindEvents';
     this.bindEvents();
     window.__qbStage = 'registerCallbacks';
-    this._registerAskUserCallback(); // 注册 ask_user 工具回调
     this._registerNotificationCallback(); // 注册 send_notification 工具回调
     this._registerHabitCallbacks(); // 注册习惯打卡工具回调
     this._registerExerciseCallbacks(); // 注册运动记录工具回调（v3.22.0）
@@ -879,7 +904,6 @@ class App {
     this._registerCultivationCallbacks(); // 注册修仙状态/洞府工具回调（v3.27.0）
     window.__qbStage = 'notificationManager.init';
     await this._withTimeout(this.notificationManager.init(), 4000, 'notificationManager.init');
-    this._refreshPetFloat().catch(() => {}); // 悬浮球随启动恢复（v3.23.0）
     this._startHabitReminderCheck(); // 启动未完成习惯提醒检查（前台横幅路径）
     window.__qbStage = 'syncDailyReminders';
     // 注册系统级每日定点提醒（晨间问候/打卡提醒/晚间复盘 — 权限未授予时静默跳过原生注册）
@@ -1049,7 +1073,7 @@ class App {
 
   async _checkDayRollover() {
     // 只在 APP 运行中、有对话历史时才检测
-    if (this._isRolloverProcessing) return;
+    if (this._isRolloverProcessing || this.isProcessing) return;
 
     const realToday = this.chatManager._getToday();
     
@@ -2633,16 +2657,6 @@ ${habits}
     document.getElementById('settlementSave').addEventListener('click', () => this._saveSettlement());
     document.getElementById('settlementReset').addEventListener('click', () => this._resetSettlement());
 
-    // ===== Ask User 弹窗事件 =====
-    document.getElementById('askUserClose').addEventListener('click', () => this._resolveAskUser(null));
-    document.getElementById('askUserSubmit').addEventListener('click', () => this._submitAskUserCustom());
-    document.getElementById('askUserInput').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.shiftKey) {
-        e.preventDefault();
-        this._submitAskUserCustom();
-      }
-    });
-
     // 菜单项 — Token 用量
     document.getElementById('menuToken').addEventListener('click', () => {
       document.getElementById('menuDropdown').style.display = 'none';
@@ -2828,12 +2842,10 @@ ${habits}
 
     // 运动面板（v3.22.0）
     document.getElementById('quickExerciseBtn').addEventListener('click', () => this.showExercisePanel());
-    document.getElementById('closeExercise').addEventListener('click', () => {
-      document.getElementById('exerciseOverlay').style.display = 'none';
-    });
+    document.getElementById('closeExercise').addEventListener('click', () => this._closeExercisePanel());
     document.getElementById('exerciseOverlay').addEventListener('click', (e) => {
       if (e.target.id === 'exerciseOverlay') {
-        document.getElementById('exerciseOverlay').style.display = 'none';
+        this._closeExercisePanel();
       }
     });
     document.getElementById('exercisePresetAddBtn').addEventListener('click', () => this._showExercisePresetManage());
@@ -2853,9 +2865,8 @@ ${habits}
       });
     });
 
-    // 宠物面板（v3.23.0）：顶栏按钮 / 悬浮球 → 打开；面板内容动态重绘 → 事件委托
+    // 宠物面板：顶栏按钮打开，面板内容动态重绘后继续使用事件委托
     document.getElementById('quickPetBtn').addEventListener('click', () => this.showPetPanel());
-    document.getElementById('petFloatBall').addEventListener('click', () => this.showPetPanel());
     document.getElementById('closePet').addEventListener('click', () => {
       document.getElementById('petOverlay').style.display = 'none';
     });
@@ -3032,7 +3043,11 @@ ${habits}
       this.hideTyping();
       const lastMsg = document.querySelector('#chatMessages .message.assistant:last-child');
       if (lastMsg && lastMsg.classList.contains('streaming')) {
-        this._updateStreamingMessage(lastMsg, '出错了：' + err.message, '', true, '');
+        lastMsg.classList.remove('streaming');
+        lastMsg.querySelector('.stream-cursor')?.remove();
+        const error = document.createElement('div');
+        error.textContent = '出错了：' + err.message;
+        lastMsg.appendChild(error);
         this._appendRetryButton(lastMsg);
       } else {
         this.addMessage('assistant', `出错了：${err.message}`);
@@ -3303,36 +3318,78 @@ ${habits}
 
     const div = document.createElement('div');
     div.className = 'message assistant streaming';
-    div.innerHTML = '<span class="stream-cursor">▋</span>';
     container.appendChild(div);
-    container.scrollTop = container.scrollHeight;
     return div;
   }
 
   // 流式调用 LLM 并实时渲染（被 sendMessage / _retryLastMessage 复用）
   async _streamRender(userContent) {
-    let bubble = null, fullText = '', thinking = '', curTool = '';
-    const onText = (chunk, full) => {
-      fullText = full; curTool = '';
-      if (!bubble) {
-        // 首个字到达：取消看门狗（避免误报"无响应"）、隐藏状态条、切到流式气泡
-        if (this._processingWatchdog) { clearTimeout(this._processingWatchdog); this._processingWatchdog = null; }
-        this._hideReqStatus();
-        this.hideTyping();
-        bubble = this._createStreamingMessage();
+    const container = document.getElementById('chatMessages');
+    let bubble, segment;
+    let fullText = '', thinking = '', curTool = '', textStart = 0, thinkingStart = 0;
+    const following = () => container.scrollHeight - container.scrollTop - container.clientHeight < 48;
+    const ensureBubble = () => {
+      if (bubble) return bubble;
+      this._clearProcessingWatchdog();
+      this._hideReqStatus();
+      this.hideTyping();
+      bubble = this._createStreamingMessage();
+      return bubble;
+    };
+    const render = (text = fullText, final = false, expandThinking = final) => {
+      const part = text.slice(textStart);
+      const thoughts = thinking.slice(thinkingStart);
+      if (final && !part.trim() && !thoughts.trim()) {
+        segment?.remove();
+        segment = null;
+        return;
       }
-      this._updateStreamingMessage(bubble, fullText, thinking, false, curTool);
-      this._scrollToBottom();
+      if (!segment) {
+        segment = document.createElement('div');
+        segment.className = 'stream-segment';
+        ensureBubble().appendChild(segment);
+      }
+      this._updateStreamingMessage(segment, part, thoughts, final, curTool, expandThinking);
+    };
+    const onText = (chunk, full) => {
+      const follow = following();
+      fullText = full; curTool = '';
+      render();
+      if (follow) this._scrollToBottom();
     };
     const onTool = (name) => {
+      if (name === 'ask_user') return;
+      const follow = following();
       curTool = name;
-      if (!bubble) { this.hideTyping(); bubble = this._createStreamingMessage(); }
-      this._updateStreamingMessage(bubble, fullText, thinking, false, curTool);
-      this._scrollToBottom();
+      render();
+      if (follow) this._scrollToBottom();
     };
     const onThinking = (chunk, full) => {
+      this._clearProcessingWatchdog();
       thinking = full;
-      if (bubble) this._updateStreamingMessage(bubble, fullText, thinking, false, curTool);
+      if (segment) render();
+    };
+    const onAskUser = async (question, options, allowCustom) => {
+      this._reqStage = 'waiting-user';
+      this._clearProcessingWatchdog();
+      const follow = following();
+      const turn = ensureBubble();
+      curTool = '';
+      // 冻结已输出的文字。答完后从追问卡片下方继续显示。
+      render(fullText, true, false);
+      textStart = fullText.length;
+      thinkingStart = thinking.length;
+      segment = null;
+      let answer;
+      try {
+        answer = await this._showAskUser(turn, question, options, allowCustom, follow);
+      } finally {
+        // 下一次模型调用由适配器重新计时，用户作答时间不计入请求耗时。
+        this._reqStage = 'waiting-server';
+        this._reqStarted = Date.now();
+      }
+      render();
+      return answer;
     };
     const messageIndex = this.chatManager.history.length - 1;
     const message = this.chatManager.history[messageIndex];
@@ -3343,24 +3400,25 @@ ${habits}
       userContent,
       // 末尾的当前用户消息由 userContent 携带，不重复发送（修复历史版本每条请求双发最新消息的问题）
       this.chatManager.getHistoryForRequest(),
-      { currentDate: this.chatManager.currentDate, preferenceSource },
+      { currentDate: this.chatManager.currentDate, preferenceSource, onAskUser },
       onText, onTool, onThinking
     );
     this.hideTyping();
     if (bubble) {
       bubble.classList.remove('streaming');
-      this._updateStreamingMessage(bubble, result.content || '', thinking, true, '');
+      render(result.content || '', true);
+      if (!bubble.childElementCount) bubble.remove();
     }
     return result;
   }
 
   // 更新流式消息内容（思考区域 + 正文）
-  _updateStreamingMessage(div, text, thinking, isFinal = false, toolName = '') {
+  _updateStreamingMessage(div, text, thinking, isFinal = false, toolName = '', expandThinking = isFinal) {
     let html = '';
     // 思考区域（折叠式）
     if (thinking && thinking.trim()) {
       const toggleLabel = isFinal ? '💭 思考过程（点击展开/折叠）' : '💭 思考中...';
-      html += `<details class="thinking-block"${isFinal ? ' open' : ''}>`;
+      html += `<details class="thinking-block"${expandThinking ? ' open' : ''}>`;
       html += `<summary class="thinking-toggle">${toggleLabel}</summary>`;
       html += `<div class="thinking-content">${this.formatMarkdown(thinking)}</div>`;
       html += `</details>`;
@@ -4044,6 +4102,10 @@ ${habits}
   }
 
   async advanceDay() {
+    if (this.isProcessing) {
+      this.showToast('等本轮对话结束后再切换日期', '', 'info');
+      return;
+    }
     // 传入 profileLearner,在清空历史前学习当日对话
     await this.chatManager.advanceDay(this.profileLearner, this.llm, summary => this._onDailySummarySaved(summary));
     this.updateDateBadge();
@@ -4778,15 +4840,6 @@ updated: ${profile.startDate}
     this.addMessage('assistant', `已应用 Kimi K3 全量预配置 ✓\n\n- 视觉/对话/摘要模型: \`${model}\`\n- 上下文窗口: 1M tokens\n- 输出上限: 32768 tokens\n- 推理强度: max\n- 温度: 0.7\n- 工具轮数: 5\n- 历史天数: 7\n- 截断字数: 800\n- ${connNote}`);
   }
 
-  // ===== Ask User 底部弹窗 =====
-
-  // 注册 ask_user 工具回调到 LLMService
-  _registerAskUserCallback() {
-    this.llmService.onAskUser = async (question, options, allowCustom) => {
-      return this._showAskUser(question, options, allowCustom);
-    };
-  }
-
   // 注册 send_notification 工具回调到 LLMService
   _registerNotificationCallback() {
     this.llmService.onSendNotification = async (title, message, delayMinutes, type) => {
@@ -5274,6 +5327,9 @@ updated: ${profile.startDate}
 
   // 注册运动工具回调到 LLMService
   _registerExerciseCallbacks() {
+    this.exercisePanel = new ExercisePanel(this.exerciseManager, record => this._addExerciseRecord(record),
+      error => this._showExerciseFeedback('运动面板', error.message, 'error'));
+    this.exerciseTracker.onPermissionDenied = () => this._refreshExercisePanelIfOpen();
     // record_exercise — 对话中记录运动（时长/距离 → MET 消耗估算 + 同名习惯联动打卡）
     this.llmService.onRecordExercise = async (args) => {
       return this._addExerciseRecord({
@@ -5297,17 +5353,20 @@ updated: ${profile.startDate}
         date: targetDate,
         today: {
           count: day.count,
-          totalMin: day.totalMin,
+          totalMin: day.timedCount ? day.totalMin : null,
           totalKm: day.totalKm,
-          totalKcal: day.totalKcal,
-          records: day.records.map(r => ({ name: r.name, time: r.time, durationMin: r.durationMin, distanceKm: r.distanceKm, kcal: r.kcal }))
+          totalKcal: day.estimatedCount ? day.totalKcal : null,
+          records: day.records.map(r => ({
+            name: r.name, time: r.time, durationMin: r.durationMin, distanceKm: r.distanceKm, kcal: r.kcal,
+            exercises: r.exercises?.map(({ name, sets }) => ({ name, sets }))
+          }))
         },
         week: {
           count: week.count,
           activeDays: week.activeDays,
-          totalMin: week.totalMin,
+          totalMin: week.timedCount ? week.totalMin : null,
           totalKm: week.totalKm,
-          totalKcal: week.totalKcal
+          totalKcal: week.estimatedCount ? week.totalKcal : null
         }
       };
     };
@@ -5325,17 +5384,22 @@ updated: ${profile.startDate}
   }
 
   // 统一记录入口：解析最新体重 → 落盘 → 同名习惯联动打卡 → toast 反馈
-  async _addExerciseRecord({ name, icon, typeKey, durationMin, distanceKm, intensity, time, note, date, source }) {
+  async _addExerciseRecord(input) {
     const weightKg = await this._latestWeightKg();
-    const result = await this.exerciseManager.addRecord({ name, icon, typeKey, durationMin, distanceKm, intensity, time, note, date, source, weightKg });
-    const habitSync = await this._syncExerciseHabit(result.record);
-    const r = result.record;
-    const distText = r.distanceKm ? ` · ${r.distanceKm}km` : '';
-    const syncText = habitSync ? `\n已联动「${habitSync.name}」打卡` : '';
-    this.showToast(`${r.icon} ${r.name} 已记录`, `${r.durationMin}分钟${distText} · 消耗约${r.kcal}kcal（MET ${r.met}·${r.metSource === 'speed' ? '按配速' : '按强度'}）${syncText}`, 'success');
-    this.petManager.onExercise().catch(() => {}); // 宠物运动奖励（v3.23.0）：产币/心情，清洁 -10
-    this.cultManager.onExercise().catch(() => {}); // 修仙打坐炼体奖励（v3.27.0）：修为
-    const week = await this.exerciseManager.getWeekSummary(7);
+    const { record: r, created } = await this.exerciseManager.addRecord({ ...input, weightKg });
+    let habitSync = null;
+    if (created && r.date === this.exerciseManager._getToday()) {
+      habitSync = await this._syncExerciseHabit(r);
+      this.petManager.onExercise().catch(() => {});
+      this.cultManager.onExercise().catch(() => {});
+    }
+    if (created) {
+      const details = ExercisePanel.recordMetrics(r);
+      if (r.kcal != null) details[details.length - 1] += `（MET ${r.met}·${r.metSource === 'speed' ? '按配速' : '按强度'}）`;
+      const syncText = habitSync ? `\n已联动「${habitSync.name}」打卡` : '';
+      this._showExerciseFeedback(`${r.icon} ${r.name} 已记录`, details.join(' · ') + syncText, 'success');
+    }
+    const week = input.source === 'ai' ? await this.exerciseManager.getWeekSummary(7) : null;
     return {
       success: true,
       name: r.name,
@@ -5344,8 +5408,8 @@ updated: ${profile.startDate}
       kcal: r.kcal,
       met: r.met,
       metSource: r.metSource,
-      weekCount: week.count,
-      weekKcal: week.totalKcal,
+      weekCount: week?.count,
+      weekKcal: week?.estimatedCount ? week.totalKcal : null,
       habitSync
     };
   }
@@ -5374,7 +5438,9 @@ updated: ${profile.startDate}
       if (!habit) return null;
       // 打卡量：习惯单位为分钟类按时长计，其他按 1 次
       const amount = (habit.unit || '').includes('分') ? record.durationMin : 1;
-      await this.habitManager.checkin(habit.id, amount, `运动联动：${record.name}${record.durationMin}分钟`);
+      if (!amount) return null;
+      const duration = record.durationMin == null ? '' : ` ${record.durationMin}分钟`;
+      await this.habitManager.checkin(habit.id, amount, `运动联动：${record.name}${duration}`);
       this._syncDailyReminders().catch(() => {}); // 打卡后刷新当日提醒文案（不弹 streak toast，避免双重提示）
       const progress = await this.habitManager.getTodayProgress(habit.id);
       return { name: habit.name, completed: progress.isCompleted };
@@ -5390,6 +5456,21 @@ updated: ${profile.startDate}
     this._startExerciseTimerTick();
   }
 
+  _closeExercisePanel() {
+    document.getElementById('exerciseOverlay').style.display = 'none';
+    this.exercisePanel.returnHome();
+    this.exercisePanel.clearFeedback();
+    this._stopExerciseTimerTick();
+  }
+
+  _showExerciseFeedback(title, message, type) {
+    if (document.getElementById('exerciseOverlay').style.display === 'flex') {
+      this.exercisePanel.showFeedback(title, message, type);
+    } else {
+      this.showToast(escapeHtml(title), escapeHtml(message), type);
+    }
+  }
+
   async _refreshExercisePanelIfOpen() {
     const overlay = document.getElementById('exerciseOverlay');
     if (overlay.style.display === 'flex') {
@@ -5400,23 +5481,19 @@ updated: ${profile.startDate}
 
   // 渲染运动面板（摘要 / 计时卡 / 快捷记录 / 历史 / 周统计）
   async _renderExercisePanel() {
-    const today = this.exerciseManager._getToday();
-    const [day, week, presets, running] = await Promise.all([
-      this.exerciseManager.getDaySummary(today),
-      this.exerciseManager.getWeekSummary(7),
+    const [presets, running] = await Promise.all([
       this.exerciseManager.getPresets(),
-      this.exerciseTracker.getRunning()
+      this.exerciseTracker.getRunning(),
+      this.exercisePanel.refresh().catch(error => this._showExerciseFeedback('读取运动记录失败', error.message, 'error'))
     ]);
     this._exercisePresets = presets; // 计时开始/保存时读取
 
-    // 摘要行
-    document.getElementById('exerciseSummary').textContent = day.count > 0
-      ? `今日 ${day.count} 次 · ${day.totalMin} 分钟${day.totalKm > 0 ? ` · ${day.totalKm} km` : ''} · 消耗约 ${day.totalKcal} kcal`
-      : `今日还没动一动 · 本周活跃 ${week.activeDays}/7 天`;
-
     // 计时卡（运行中 / 结束待保存 / 待机）
     this._exerciseLastWeightKg = await this._latestWeightKg();
-    this._renderExerciseTimerCard(running);
+    if (!this._exerciseStopResult || this._exerciseStopResult !== this._exerciseRenderedStop) {
+      this._renderExerciseTimerCard(running);
+      this._exerciseRenderedStop = this._exerciseStopResult;
+    }
 
     // 快捷记录区（预设 chips → 时长档位 + 计时入口）
     const quickArea = document.getElementById('exerciseQuickArea');
@@ -5438,6 +5515,8 @@ updated: ${profile.startDate}
             name: preset.name, icon: preset.icon, typeKey: preset.typeKey,
             durationMin: Number(e.target.dataset.min), source: 'quick'
           });
+        } catch (error) {
+          this._showExerciseFeedback('运动记录保存失败', error.message, 'error');
         } finally {
           e.target.disabled = false;
         }
@@ -5450,51 +5529,6 @@ updated: ${profile.startDate}
         if (preset) await this._startExerciseTimer(preset);
       });
     });
-
-    // 历史列表（近 7 天按日分组）+ 周统计
-    const historyEl = document.getElementById('exerciseHistory');
-    const emptyEl = document.getElementById('exerciseEmpty');
-    const weekStatEl = document.getElementById('exerciseWeekStat');
-    const records = await this.exerciseManager.getRecentRecords(7);
-
-    if (records.length === 0) {
-      historyEl.innerHTML = '';
-      weekStatEl.style.display = 'none';
-      emptyEl.style.display = 'block';
-    } else {
-      emptyEl.style.display = 'none';
-      const byDate = new Map();
-      for (const r of records) {
-        if (!byDate.has(r.date)) byDate.set(r.date, []);
-        byDate.get(r.date).push(r);
-      }
-      const yesterday = this.exerciseManager._addDays(today, -1);
-      const weekLabel = '日一二三四五六';
-      const groups = [...byDate.entries()].sort((a, b) => b[0].localeCompare(a[0]));
-      historyEl.innerHTML = groups.map(([date, list]) => {
-        const label = date === today ? '今天'
-          : date === yesterday ? '昨天'
-          : `${date.slice(5)} 周${weekLabel[new Date(date + 'T00:00:00').getDay()]}`;
-        const rows = list.sort((a, b) => (a.time || '').localeCompare(b.time || '')).map(r => `
-          <div class="exercise-record-row">
-            <span class="exercise-record-main">${r.icon} ${escapeHtml(r.name)}${r.note ? `<span style="color:var(--muted2)">（${escapeHtml(r.note)}）</span>` : ''}</span>
-            <span class="exercise-record-metrics">${r.durationMin}分钟${r.distanceKm ? ` · ${r.distanceKm}km` : ''} · ~${r.kcal}kcal${r.time ? ` · ${r.time}` : ''}</span>
-            <button class="exercise-record-delete" data-record-id="${r.id}" title="撤销这条记录">×</button>
-          </div>`).join('');
-        return `<div class="exercise-day-group"><div class="exercise-day-label">${label}</div>${rows}</div>`;
-      }).join('');
-
-      weekStatEl.style.display = 'block';
-      weekStatEl.innerHTML = `本周：<strong>${week.count}</strong> 次 · ${week.totalMin} 分钟${week.totalKm > 0 ? ` · ${week.totalKm} km` : ''} · 消耗约 ~${week.totalKcal} kcal · 活跃 ${week.activeDays}/7 天`;
-
-      historyEl.querySelectorAll('.exercise-record-delete').forEach(btn => {
-        btn.addEventListener('click', async (e) => {
-          if (confirm('撤销这条运动记录？（已联动的习惯打卡不会自动撤销）')) {
-            await this.exerciseManager.deleteRecord(e.target.dataset.recordId);
-          }
-        });
-      });
-    }
   }
 
   // 计时卡三态：running（运行中）/ stopping（结束待保存表单）/ idle（待机）
@@ -5605,7 +5639,7 @@ updated: ${profile.startDate}
     });
     this._exerciseStopResult = null;
     if (outdoor && !r.gpsActive) {
-      this.showToast('已开始计时（仅计时）', r.gpsReason === 'permission_denied'
+      this._showExerciseFeedback('已开始计时（仅计时）', r.gpsReason === 'permission_denied'
         ? '定位权限未授权，距离可结束后手动填写'
         : '定位不可用，距离可结束后手动填写', 'info');
     }
@@ -5624,19 +5658,30 @@ updated: ${profile.startDate}
   // 保存计时产生的运动记录
   async _confirmSaveTimerRecord() {
     const r = this._exerciseStopResult;
-    if (!r) return;
+    const save = document.getElementById('exerciseSaveConfirm');
+    const discard = document.getElementById('exerciseSaveDiscard');
+    if (!r || !save || save.disabled) return;
     const min = Number(document.getElementById('exerciseSaveMin').value) || r.durationMin;
     const kmRaw = document.getElementById('exerciseSaveKm').value.trim();
     const km = kmRaw === '' ? null : Number(kmRaw);
     const chip = document.querySelector('#exerciseTimerCard .exercise-intensity-chip.active');
     const note = document.getElementById('exerciseSaveNote').value.trim();
-    this._exerciseStopResult = null;
-    await this._addExerciseRecord({
-      name: r.name, icon: r.icon, typeKey: r.typeKey,
-      durationMin: min, distanceKm: km, intensity: chip?.dataset.i || 'medium',
-      note, source: 'timer'
-    });
-    await this._renderExercisePanel();
+    save.disabled = true;
+    discard.disabled = true;
+    try {
+      await this._addExerciseRecord({
+        name: r.name, icon: r.icon, typeKey: r.typeKey,
+        durationMin: min, distanceKm: km, intensity: chip?.dataset.i || 'medium',
+        note, source: 'timer'
+      });
+      this._exerciseStopResult = null;
+      await this._renderExercisePanel();
+    } catch (error) {
+      this._showExerciseFeedback('运动记录保存失败', error.message, 'error');
+    } finally {
+      save.disabled = false;
+      discard.disabled = false;
+    }
   }
 
   // 秒表显示 1s tick（仅面板打开且有活动计时；时间由 tracker 按时间戳实时计算，此处只刷 DOM）
@@ -5786,10 +5831,9 @@ updated: ${profile.startDate}
       return { success: false, message: `未知操作: ${action}（可选 status/pack/unpack）` };
     };
 
-    // 数据变化 → 刷新面板 + 悬浮球
+    // 数据变化 → 刷新打开的面板
     this.petManager.onChangeCallback = () => {
       this._refreshPetPanelIfOpen();
-      this._refreshPetFloat();
     };
   }
 
@@ -6055,7 +6099,7 @@ ${intent.allDone ? '4. 主人旅行期间坚持完成了所有习惯，要为此
     return text.length > 10 ? text : null; // 太短视为失败走模板
   }
 
-  // 打开宠物面板（顶栏按钮 / 悬浮球共用）
+  // 打开宠物面板
   async showPetPanel() {
     document.getElementById('petOverlay').style.display = 'flex';
     await this._renderPetPanel();
@@ -6064,24 +6108,6 @@ ${intent.allDone ? '4. 主人旅行期间坚持完成了所有习惯，要为此
   async _refreshPetPanelIfOpen() {
     const overlay = document.getElementById('petOverlay');
     if (overlay && overlay.style.display === 'flex') await this._renderPetPanel();
-  }
-
-  // 悬浮球：表情随物种、状态环颜色随最差状态值；无宠物/出走/隐藏开关时不显示
-  async _refreshPetFloat() {
-    const ball = document.getElementById('petFloatBall');
-    if (!ball) return;
-    let state = null;
-    try {
-      state = await this.petManager.getState();
-    } catch (_) { /* 读取失败隐藏即可 */ }
-    if (!state || state.ranAway || state.hideFloat) {
-      ball.style.display = 'none';
-      return;
-    }
-    ball.style.display = 'flex';
-    document.getElementById('petFloatEmoji').textContent = PetManager.speciesDef(state.species).icon;
-    const min = Math.min(state.stats.hunger, state.stats.clean, state.stats.mood, state.stats.health);
-    document.getElementById('petFloatDot').className = 'pet-float-dot' + (min < 30 ? ' bad' : min < 60 ? ' warn' : '');
   }
 
   // 状态条行（val < 30 红 / < 60 黄）
@@ -6274,7 +6300,6 @@ ${intent.allDone ? '4. 主人旅行期间坚持完成了所有习惯，要为此
       ${travelHtml}
       <div class="pet-actions">
         <button class="btn" id="petFreePlayBtn" type="button" ${traveling ? 'disabled title="旅行中摸不到它"' : ''}>${traveling ? '🎒 旅行中…' : '🫳 摸摸头（每日 3 次）'}</button>
-        <button class="btn" id="petHideFloatBtn" type="button">${state.hideFloat ? '显示悬浮球' : '隐藏悬浮球'}</button>
       </div>
       <div class="pet-section-title">🎒 背包（点物品使用）</div>
       ${invHtml}
@@ -6304,7 +6329,6 @@ ${intent.allDone ? '4. 主人旅行期间坚持完成了所有习惯，要为此
         if (created) {
           this.showToast('🐾 领养成功', `${state.name} 已加入你的减肥之旅`, 'success');
           await this._renderPetPanel();
-          this._refreshPetFloat();
         }
       } catch (err) {
         this.showToast('领养失败', err.message, 'error');
@@ -6314,16 +6338,6 @@ ${intent.allDone ? '4. 主人旅行期间坚持完成了所有习惯，要为此
     if (e.target.closest('#petFreePlayBtn')) {
       const r = await this.petManager.freePlay();
       this.showToast(r.success ? '🫳 摸了摸头' : '今天先到这里', r.message, r.success ? 'success' : 'info');
-      return;
-    }
-    if (e.target.closest('#petHideFloatBtn')) {
-      const state = await this.petManager.getState();
-      if (state) {
-        state.hideFloat = !state.hideFloat;
-        await this.petManager._saveState(state);
-        this._refreshPetFloat();
-        await this._renderPetPanel();
-      }
       return;
     }
     if (e.target.closest('#petComeBackBtn')) {
@@ -7048,64 +7062,78 @@ ${dayLog || '（昨日无修行动态）'}
     }, 8000);
   }
 
-  // 显示底部弹窗，返回 Promise<string>
-  _showAskUser(question, options, allowCustom) {
-    return new Promise((resolve) => {
-      this._askUserResolve = resolve;
+  // 追问放在聊天气泡中，作答后保留问题与答案，供用户回看。
+  _showAskUser(turn, question, options, allowCustom, follow) {
+    const card = document.createElement('form');
+    card.className = 'ask-user-card';
+    card.setAttribute('aria-label', '轻伴的追问');
+    card.innerHTML = `
+      <div class="ask-user-header">
+        <p class="ask-user-title"></p>
+        <button type="button" class="ask-user-skip">跳过</button>
+      </div>
+      <div class="ask-user-options"></div>`;
+    card.querySelector('.ask-user-title').textContent = question;
+    const skip = card.querySelector('.ask-user-skip');
+    const choices = card.querySelector('.ask-user-options');
+    let input;
+    if (allowCustom) {
+      const custom = document.createElement('div');
+      custom.className = 'ask-user-custom';
+      custom.innerHTML = '<input type="text" class="ask-user-input" aria-label="自定义回答" placeholder="或输入回答" required>'
+        + '<button type="submit" class="btn accent ask-user-submit">发送</button>';
+      card.appendChild(custom);
+      input = custom.querySelector('input');
+    }
 
-      // 设置问题文本
-      document.getElementById('askUserQuestion').textContent = question;
-
-      // 生成选项按钮
-      const optionsContainer = document.getElementById('askUserOptions');
-      optionsContainer.innerHTML = '';
-      for (const opt of options) {
-        const btn = document.createElement('button');
-        btn.className = 'ask-user-option';
-        btn.innerHTML = `<span class="ask-user-option-bullet"></span><span class="ask-user-option-text">${this._escapeHtml(opt)}</span>`;
-        btn.addEventListener('click', () => this._resolveAskUser(opt));
-        optionsContainer.appendChild(btn);
+    return new Promise(resolve => {
+      let answered = false;
+      const finish = value => {
+        if (answered) return;
+        answered = true;
+        skip.remove();
+        choices.remove();
+        input?.parentElement.remove();
+        const reply = document.createElement('div');
+        reply.className = 'ask-user-reply';
+        reply.textContent = value ? '已回答：' + value : '已跳过';
+        card.appendChild(reply);
+        resolve(value || '（用户跳过了此问题）');
+      };
+      skip.addEventListener('click', () => finish(null));
+      for (const option of Array.isArray(options) ? options : []) {
+        if (typeof option !== 'string' || !option.trim()) continue;
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'ask-user-option';
+        button.textContent = option;
+        button.addEventListener('click', () => finish(option));
+        choices.appendChild(button);
       }
 
-      // 控制自定义输入区域
-      const customArea = document.getElementById('askUserCustom');
-      customArea.style.display = allowCustom ? 'flex' : 'none';
-
-      // 清空输入框
-      document.getElementById('askUserInput').value = '';
-
-      // 显示弹窗
-      document.getElementById('askUserOverlay').style.display = 'flex';
-
-      // 如果允许自定义输入，自动聚焦
-      if (allowCustom) {
-        setTimeout(() => document.getElementById('askUserInput').focus(), 300);
+      let composing = false;
+      input?.addEventListener('compositionstart', () => { composing = true; });
+      input?.addEventListener('compositionend', () => { composing = false; });
+      input?.addEventListener('keydown', event => {
+        if (event.key === 'Enter' && (composing || event.isComposing || event.keyCode === 229)) event.preventDefault();
+      });
+      card.addEventListener('submit', event => {
+        event.preventDefault();
+        const value = input?.value.trim();
+        if (!composing && value) finish(value);
+      });
+      turn.classList.add('has-ask-user');
+      turn.appendChild(card);
+      if (follow) {
+        const container = document.getElementById('chatMessages');
+        const viewport = container.getBoundingClientRect();
+        const questionBox = card.getBoundingClientRect();
+        // 能显示完整卡片就显示，卡片较高时先保留问题标题及上一段回复。
+        const keepAbove = Math.min(88, viewport.height / 4);
+        const offset = Math.min(questionBox.bottom - viewport.bottom, questionBox.top - viewport.top - keepAbove);
+        if (offset > 0) container.scrollTop += offset;
       }
     });
-  }
-
-  // 提交自定义输入
-  _submitAskUserCustom() {
-    const input = document.getElementById('askUserInput');
-    const value = input.value.trim();
-    if (!value) return;
-    this._resolveAskUser(value);
-  }
-
-  // 统一 resolve — 处理用户选择、自定义输入、跳过
-  _resolveAskUser(value) {
-    document.getElementById('askUserOverlay').style.display = 'none';
-    if (this._askUserResolve) {
-      this._askUserResolve(value || '（用户跳过了此问题）');
-      this._askUserResolve = null;
-    }
-  }
-
-  // HTML 转义
-  _escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
   }
 
   // 更新 Token 用量条
@@ -7156,6 +7184,12 @@ ${dayLog || '（昨日无修行动态）'}
   }
 
   // ===== UI 辅助 =====
+  _clearProcessingWatchdog() {
+    if (this._processingWatchdog === null || this._processingWatchdog === undefined) return;
+    clearTimeout(this._processingWatchdog);
+    this._processingWatchdog = null;
+  }
+
   setProcessing(processing) {
     this.isProcessing = processing;
     const sendBtn = document.getElementById('sendBtn');
@@ -7164,11 +7198,13 @@ ${dayLog || '（昨日无修行动态）'}
     const input = document.getElementById('messageInput');
     if (processing) {
       input.setAttribute('data-processing', 'true');
-      // 看门狗：非流式请求可能长时间静默（服务端 thinking / 视觉编码），
-      // 超过 3 分钟仍无响应则自动解锁，避免界面永久卡死、后续发送全部静默吞掉
-      if (this._processingWatchdog) clearTimeout(this._processingWatchdog);
-      this._processingWatchdog = setTimeout(() => {
-        if (!this.isProcessing) return;
+      // 首次模型响应之前保留看门狗，后续流式请求使用适配器的连接与读取超时。
+      this._reqStarted = Date.now();
+      this._reqStage = 'preparing';
+      this._clearProcessingWatchdog();
+      const watchdog = setTimeout(() => {
+        if (this._processingWatchdog !== watchdog || !this.isProcessing || this._reqStage === 'waiting-user') return;
+        this._processingWatchdog = null;
         this.isProcessing = false;
         const sb = document.getElementById('sendBtn'); if (sb) sb.disabled = false;
         input.removeAttribute('data-processing');
@@ -7181,14 +7217,14 @@ ${dayLog || '（昨日无修行动态）'}
         this._appendRetryButton(null);
         input.focus();
       }, 180000);
+      this._processingWatchdog = watchdog;
       // 实时请求状态条：显示「卡在哪一步、等了多久」，方便排查
-      this._reqStarted = Date.now();
-      if (this._reqStage !== 'waiting-server') this._reqStage = 'preparing';
       this._showReqStatus();
       if (this._reqTimer) clearInterval(this._reqTimer);
       this._reqTimer = setInterval(() => this._showReqStatus(), 1000);
     } else {
-      if (this._processingWatchdog) { clearTimeout(this._processingWatchdog); this._processingWatchdog = null; }
+      this._clearProcessingWatchdog();
+      this._reqStage = null;
       if (this._reqTimer) { clearInterval(this._reqTimer); this._reqTimer = null; }
       this._hideReqStatus();
       input.removeAttribute('data-processing');
@@ -7198,12 +7234,12 @@ ${dayLog || '（昨日无修行动态）'}
 
   // 请求进行中状态条（每秒刷新一次已等待秒数 + 当前阶段）
   _showReqStatus() {
-    if (!this.isProcessing) return;
+    if (!this.isProcessing || this._reqStage === 'waiting-user') return;
     // 监听「请求已真正发出」事件，区分「前端准备」与「等服务端返回」两个阶段
     if (!window.__qbStageBound) {
       window.__qbStageBound = true;
       window.addEventListener('qb-llm-stage', (e) => {
-        if (e.detail && e.detail.stage === 'sent') {
+        if (this.isProcessing && this._reqStage !== 'waiting-user' && e.detail?.stage === 'sent') {
           this._reqStage = 'waiting-server';
           if (e.detail.hasImages !== undefined) this._reqIsImg = e.detail.hasImages;
           this._showReqStatus();

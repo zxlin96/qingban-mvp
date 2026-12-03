@@ -8,7 +8,7 @@
 
 // 体重缺失兜底值（onboarding 会填体重，正常不触发）
 const DEFAULT_WEIGHT_KG = 60;
-// 距离少于此值视为 GPS 漂移噪声，不按配速估算（也不写入记录）
+// 距离少于此值不用于按配速估算消耗
 const MIN_DISTANCE_KM = 0.05;
 // 时长少于此分钟数不启用配速估算（时间太短配速不稳定）
 const MIN_SPEED_DURATION_MIN = 5;
@@ -18,6 +18,7 @@ export class ExerciseManager {
     this.fm = fileManager;
     this.recordsPath = '.meta/exercise-records.json';
     this.presetsPath = '.meta/exercise-presets.json';
+    this.draftPath = '.meta/exercise-strength-draft.json';
     this.onChangeCallback = null; // 数据变化时通知 UI 刷新
   }
 
@@ -173,54 +174,213 @@ export class ExerciseManager {
 
   // ===== 运动记录 =====
 
-  // 记录一次运动（同一天可多次）。weightKg 由调用方从趋势数据解析传入（缺失走兜底）
-  async addRecord({ name, icon, typeKey, durationMin, distanceKm, intensity, time, note, source, date, weightKg }) {
-    const def = ExerciseManager.getDef(typeKey);
-    const est = ExerciseManager.estimateKcal({
-      typeKey: def.typeKey,
-      durationMin,
-      distanceKm,
-      intensity,
-      weightKg
+  async getStrengthDraft() {
+    const raw = await this.fm.readFile(this.draftPath);
+    return raw ? JSON.parse(raw) : null;
+  }
+
+  async startStrengthDraft() {
+    let draft;
+    await this.fm.updateFiles([this.draftPath], current => {
+      if (current[this.draftPath]) {
+        draft = JSON.parse(current[this.draftPath]);
+        return {};
+      }
+      draft = {
+        id: this._generateId('ex'), name: '', typeKey: 'gym', date: this._getToday(),
+        time: this._nowHHMM(), timestamp: new Date().toISOString(),
+        durationMin: '', intensity: 'medium', note: '', exercises: []
+      };
+      return { [this.draftPath]: JSON.stringify(draft) };
     });
-    const km = (Number.isFinite(Number(distanceKm)) && Number(distanceKm) > MIN_DISTANCE_KM)
-      ? Math.round(Number(distanceKm) * 10) / 10 : null;
-    const record = {
-      id: this._generateId('ex'),
-      name: (name || def.label).trim() || def.label,
-      icon: icon || def.icon,
-      typeKey: def.typeKey,
-      date: /^\d{4}-\d{2}-\d{2}$/.test(date || '') ? date : this._getToday(),
-      time: /^\d{1,2}:\d{2}$/.test(time || '') ? time : this._nowHHMM(),
-      durationMin: Math.max(1, Math.round(Number(durationMin) || 1)),
-      distanceKm: km,
-      intensity: ['low', 'medium', 'high'].includes(intensity) ? intensity : 'medium',
-      note: note || '',
-      met: Math.round(est.met * 10) / 10,
-      metSource: est.metSource,
-      weightKg: est.weightKg,
-      kcal: est.kcal,
-      source: ['quick', 'panel', 'timer', 'ai'].includes(source) ? source : 'panel',
-      timestamp: new Date().toISOString()
-    };
-    const records = await this._loadRecords();
-    records.push(record);
-    await this._saveRecords(records);
-    await this._writeDayMd(record.date);
+    return draft;
+  }
+
+  async storeStrengthDraft(id, draft = null) {
+    const content = draft === null ? null : JSON.stringify(draft);
+    const writes = await this.fm.updateFiles([this.draftPath], current => {
+      if (!current[this.draftPath] || JSON.parse(current[this.draftPath]).id !== id) return {};
+      return { [this.draftPath]: content };
+    });
+    return Object.hasOwn(writes, this.draftPath);
+  }
+
+  // weightKg 是估算消耗用的体重快照，动作的负重另存于各组。
+  async addRecord(input) {
+    const { draftId } = input;
+    let record = this._buildRecord({ ...input, id: draftId || this._generateId('ex') });
+    const paths = draftId ? [this.recordsPath, this.draftPath] : [this.recordsPath];
+    const writes = await this.fm.updateFiles(paths, current => {
+      const records = this._parseRecords(current[this.recordsPath]);
+      const existing = draftId && records.find(r => r.id === draftId);
+      if (existing) {
+        record = existing;
+        return {};
+      }
+      if (draftId && (!current[this.draftPath] || JSON.parse(current[this.draftPath]).id !== draftId)) {
+        throw new Error('这份力量训练草稿已关闭，请重新打开运动面板');
+      }
+      records.push(record);
+      const updates = this._recordWrites(records, [record.date]);
+      if (draftId) updates[this.draftPath] = null;
+      return updates;
+    });
+    const created = Object.hasOwn(writes, this.recordsPath);
+    if (created) this._notifyChange();
+    const { kcal, met, metSource, weightKg } = record;
+    return { record, created, kcal, met, metSource, weightKg };
+  }
+
+  async updateRecord(id, changes) {
+    let updated;
+    await this.fm.updateFiles([this.recordsPath], current => {
+      const records = this._parseRecords(current[this.recordsPath]);
+      const index = records.findIndex(r => r.id === id);
+      if (index === -1) throw new Error('这条运动记录已删除');
+      const previous = records[index];
+      const next = { ...previous, ...changes, id, timestamp: previous.timestamp, weightKg: previous.weightKg };
+      if (next.typeKey !== previous.typeKey) next.icon = null;
+      updated = this._buildRecord(next);
+      records[index] = updated;
+      return this._recordWrites(records, [previous.date, updated.date]);
+    });
     this._notifyChange();
-    return { record, kcal: record.kcal, met: record.met, metSource: record.metSource, weightKg: record.weightKg };
+    return updated;
   }
 
   async deleteRecord(id) {
-    const records = await this._loadRecords();
-    const idx = records.findIndex(r => r.id === id);
-    if (idx === -1) return false;
-    const date = records[idx].date;
-    records.splice(idx, 1);
-    await this._saveRecords(records);
-    await this._writeDayMd(date);
-    this._notifyChange();
-    return true;
+    const writes = await this.fm.updateFiles([this.recordsPath], current => {
+      const records = this._parseRecords(current[this.recordsPath]);
+      const index = records.findIndex(r => r.id === id);
+      if (index === -1) return {};
+      const [record] = records.splice(index, 1);
+      return this._recordWrites(records, [record.date]);
+    });
+    const deleted = Object.hasOwn(writes, this.recordsPath);
+    if (deleted) this._notifyChange();
+    return deleted;
+  }
+
+  _buildRecord({ id, name, icon, typeKey, durationMin, distanceKm, intensity, time, note, source, date, weightKg, timestamp, exercises }) {
+    const strength = Array.isArray(exercises);
+    const def = ExerciseManager.getDef(strength ? 'gym' : typeKey);
+    const minutes = Number(durationMin);
+    const duration = strength && (durationMin === '' || durationMin == null)
+      ? null : Math.max(1, Math.round(Number.isFinite(minutes) ? minutes : 1));
+    const km = !strength && Number.isFinite(Number(distanceKm)) && Number(distanceKm) > 0
+      ? Math.round(Number(distanceKm) * 1000) / 1000 || null : null;
+    const intensityKey = ['low', 'medium', 'high'].includes(intensity) ? intensity : 'medium';
+    const est = duration !== null
+      ? ExerciseManager.estimateKcal({ typeKey: def.typeKey, durationMin: duration, distanceKm: km, intensity: intensityKey, weightKg })
+      : { met: null, metSource: null, weightKg: weightKg ?? DEFAULT_WEIGHT_KG, kcal: null };
+    const record = {
+      id, name: (name || '').trim() || (strength ? '力量训练' : def.label), icon: icon || def.icon,
+      typeKey: def.typeKey, date: /^\d{4}-\d{2}-\d{2}$/.test(date || '') ? date : this._getToday(),
+      time: /^\d{1,2}:\d{2}$/.test(time || '') ? time.padStart(5, '0') : this._nowHHMM(),
+      durationMin: duration, distanceKm: km, intensity: intensityKey, note: note || '',
+      met: est.met === null ? null : Math.round(est.met * 10) / 10,
+      metSource: est.metSource, weightKg: est.weightKg, kcal: est.kcal,
+      source: ['quick', 'panel', 'timer', 'ai'].includes(source) ? source : 'panel',
+      timestamp: timestamp || new Date().toISOString()
+    };
+    if (strength) record.exercises = ExerciseManager._normalizeExercises(exercises);
+    return record;
+  }
+
+  static _normalizeExercises(exercises) {
+    const groups = new Map();
+    for (const action of exercises) {
+      const name = action.name.trim();
+      const sets = [];
+      for (const set of action.sets) {
+        if ((set.reps === '' || set.reps == null) && (set.loadKg === '' || set.loadKg == null)) continue;
+        const reps = Number(set.reps);
+        const loadKg = set.loadKg === '' || set.loadKg == null ? null : Number(set.loadKg);
+        if (!Number.isSafeInteger(reps) || reps < 1) throw new Error('每组次数须为正整数');
+        if (loadKg !== null && (!Number.isFinite(loadKg) || loadKg < 0)) throw new Error('负重须为 0 或正数');
+        sets.push({ reps, loadKg });
+      }
+      if (!name || sets.length === 0) continue;
+      const exercise = { name, libraryId: action.libraryId || null, muscles: action.muscles || [], sets };
+      const key = ExerciseManager.exerciseKey(exercise);
+      if (groups.has(key)) groups.get(key).sets.push(...sets);
+      else groups.set(key, exercise);
+    }
+    if (groups.size === 0) throw new Error('至少记录一组训练次数');
+    return [...groups.values()];
+  }
+
+  static exerciseKey(action) {
+    return action.libraryId ? `library:${action.libraryId}`
+      : `custom:${action.name.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()}`;
+  }
+
+  async getHistory() {
+    return (await this._loadRecords()).sort(ExerciseManager.compareRecords);
+  }
+
+  static compareRecords(a, b) {
+    return b.date.localeCompare(a.date)
+      || (b.time || '').padStart(5, '0').localeCompare((a.time || '').padStart(5, '0'))
+      || (b.timestamp || '').localeCompare(a.timestamp || '')
+      || b.id.localeCompare(a.id);
+  }
+
+  static summarize(records) {
+    return {
+      count: records.length,
+      activeDays: new Set(records.map(r => r.date)).size,
+      totalMin: records.reduce((sum, r) => sum + (r.durationMin ?? 0), 0),
+      totalKm: Math.round(records.reduce((sum, r) => sum + (r.distanceKm ?? 0), 0) * 1000) / 1000,
+      totalKcal: records.reduce((sum, r) => sum + (r.kcal ?? 0), 0),
+      timedCount: records.filter(r => r.durationMin != null).length,
+      estimatedCount: records.filter(r => r.kcal != null).length
+    };
+  }
+
+  static buildProgress(records) {
+    const byType = new Map();
+    const byAction = new Map();
+    for (const record of [...records].sort(ExerciseManager.compareRecords)) {
+      if (!record.exercises) {
+        const group = byType.get(record.typeKey) || [];
+        group.push(record);
+        byType.set(record.typeKey, group);
+      }
+      for (const action of record.exercises || []) {
+        const key = ExerciseManager.exerciseKey(action);
+        const entry = byAction.get(key) || { name: action.name, recent: [], maxLoadKg: null };
+        if (entry.recent.length < 2) entry.recent.push({ date: record.date, sets: action.sets });
+        for (const set of action.sets) {
+          if (set.loadKg > 0) entry.maxLoadKg = Math.max(entry.maxLoadKg ?? 0, set.loadKg);
+        }
+        byAction.set(key, entry);
+      }
+    }
+    return {
+      ...ExerciseManager.summarize(records),
+      activities: [...byType].map(([typeKey, group]) => {
+        const measured = group.filter(r => r.distanceKm > 0 && r.durationMin > 0);
+        const { totalKm, totalMin } = ExerciseManager.summarize(measured);
+        return { typeKey, ...ExerciseManager.summarize(group), pace: ExerciseManager.formatPace(typeKey, totalMin, totalKm) };
+      }),
+      strength: [...byAction.values()]
+    };
+  }
+
+  static formatPace(typeKey, durationMin, distanceKm) {
+    if (!(durationMin > 0 && distanceKm > 0)) return '';
+    if (typeKey === 'walk' || typeKey === 'run' || typeKey === 'hike') {
+      const seconds = Math.round(durationMin * 60 / distanceKm);
+      return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')} 分/公里`;
+    }
+    return `${(distanceKm * 60 / durationMin).toFixed(1)} 公里/小时`;
+  }
+
+  static formatSet({ reps, loadKg }) {
+    if (loadKg === 0) return `${reps} 次（自重）`;
+    if (loadKg == null) return `${reps} 次（负重未记录）`;
+    return `${reps} 次 × ${loadKg} kg`;
   }
 
   async getRecordsByDate(date) {
@@ -238,13 +398,7 @@ export class ExerciseManager {
   // 单日汇总
   async getDaySummary(date) {
     const records = await this.getRecordsByDate(date);
-    return {
-      count: records.length,
-      totalMin: records.reduce((s, r) => s + r.durationMin, 0),
-      totalKm: Math.round(records.reduce((s, r) => s + (r.distanceKm || 0), 0) * 10) / 10,
-      totalKcal: records.reduce((s, r) => s + r.kcal, 0),
-      records
-    };
+    return { ...ExerciseManager.summarize(records), records };
   }
 
   // 近 N 天周汇总（趋势面板与周报共用）
@@ -253,29 +407,22 @@ export class ExerciseManager {
     const daysList = [];
     for (let i = days - 1; i >= 0; i--) {
       const date = this._addDays(endDate, -i);
-      const dayRecords = records.filter(r => r.date === date);
+      const day = ExerciseManager.summarize(records.filter(r => r.date === date));
       daysList.push({
-        date,
-        count: dayRecords.length,
-        min: dayRecords.reduce((s, r) => s + r.durationMin, 0),
-        km: Math.round(dayRecords.reduce((s, r) => s + (r.distanceKm || 0), 0) * 10) / 10,
-        kcal: dayRecords.reduce((s, r) => s + r.kcal, 0)
+        date, count: day.count, min: day.totalMin, km: day.totalKm,
+        kcal: day.totalKcal, estimatedCount: day.estimatedCount
       });
     }
     const byType = {};
     for (const r of records) {
       const t = byType[r.typeKey] || (byType[r.typeKey] = { label: ExerciseManager.getDef(r.typeKey).label, count: 0, min: 0, kcal: 0 });
       t.count++;
-      t.min += r.durationMin;
-      t.kcal += r.kcal;
+      t.min += r.durationMin ?? 0;
+      t.kcal += r.kcal ?? 0;
     }
     return {
       days: daysList,
-      activeDays: daysList.filter(d => d.count > 0).length,
-      totalMin: daysList.reduce((s, d) => s + d.min, 0),
-      totalKm: Math.round(daysList.reduce((s, d) => s + d.km, 0) * 10) / 10,
-      totalKcal: daysList.reduce((s, d) => s + d.kcal, 0),
-      count: records.length,
+      ...ExerciseManager.summarize(records),
       byType
     };
   }
@@ -295,25 +442,30 @@ export class ExerciseManager {
       return lines.join('\n');
     }
     for (const r of records) {
-      lines.push(`## ${r.time ? r.time + ' ' : ''}${r.icon} ${r.name}`);
-      lines.push(`- 类型: ${ExerciseManager.getDef(r.typeKey).label}`);
-      lines.push(`- 时长: ${r.durationMin} 分钟`);
+      const oneLine = text => text.replace(/\s+/g, ' ').trim();
+      lines.push(`## ${r.time ? r.time + ' ' : ''}${r.icon} ${oneLine(r.name)}`);
+      lines.push(`- 类型: ${r.exercises ? '力量训练' : ExerciseManager.getDef(r.typeKey).label}`);
+      lines.push(`- 时长: ${r.durationMin == null ? '未记录' : `${r.durationMin} 分钟`}`);
       if (r.distanceKm) {
         const hours = r.durationMin / 60;
         lines.push(`- 距离: ${r.distanceKm} km（配速 ${Math.round(r.distanceKm / hours * 10) / 10} km/h）`);
       }
       lines.push(`- 强度: ${ExerciseManager.intensityLabel(r.intensity)}`);
-      const basis = r.metSource === 'speed' ? '按配速' : '按强度档';
-      lines.push(`- 估算消耗: ~${r.kcal} kcal（MET ${r.met} · ${r.weightKg}kg · ${basis}）`);
-      if (r.note) lines.push(`- 备注: ${r.note}`);
+      if (r.kcal != null) {
+        const basis = r.metSource === 'speed' ? '按配速' : '按强度档';
+        lines.push(`- 估算消耗: ~${r.kcal} kcal（MET ${r.met} · ${r.weightKg}kg · ${basis}）`);
+      }
+      for (const action of r.exercises || []) {
+        const muscles = action.muscles?.length ? `（${action.muscles.map(oneLine).join('、')}）` : '';
+        lines.push(`- 动作: ${oneLine(action.name)}${muscles} · ${action.sets.length} 组 · ${action.sets.map(ExerciseManager.formatSet).join(' / ')}`);
+      }
+      if (r.note) lines.push(`- 备注: ${oneLine(r.note)}`);
       lines.push('');
     }
-    const totalMin = records.reduce((s, r) => s + r.durationMin, 0);
-    const totalKm = Math.round(records.reduce((s, r) => s + (r.distanceKm || 0), 0) * 10) / 10;
-    const totalKcal = records.reduce((s, r) => s + r.kcal, 0);
+    const { totalMin, totalKm, totalKcal, timedCount, estimatedCount } = ExerciseManager.summarize(records);
     lines.push(`## 当日汇总`);
-    lines.push(`- 总估算消耗: ~${totalKcal} kcal`);
-    lines.push(`- 总时长: ${totalMin} 分钟`);
+    if (estimatedCount) lines.push(`- 总估算消耗: ~${totalKcal} kcal`);
+    if (timedCount) lines.push(`- 总时长: ${totalMin} 分钟`);
     if (totalKm > 0) lines.push(`- 总距离: ${totalKm} km`);
     lines.push(`- 记录次数: ${records.length} 次`);
     lines.push('');
@@ -333,39 +485,35 @@ export class ExerciseManager {
     const dayLines = [...byDate.entries()]
       .sort((a, b) => a[0].localeCompare(b[0]))
       .map(([date, list]) => {
-        const items = list.map(r => `${r.name} ${r.durationMin}min${r.distanceKm ? `·${r.distanceKm}km` : ''} ~${r.kcal}kcal`);
+        const items = list.map(r => `${r.name} ${r.durationMin == null ? '时长未记录' : `${r.durationMin}min`}${r.distanceKm ? `·${r.distanceKm}km` : ''}${r.kcal == null ? '' : ` ~${r.kcal}kcal`}`);
         return `- ${date.slice(5)}：${items.join('、')}`;
       });
-    dayLines.push(`- 本周合计：${week.count} 次 · ${week.totalMin} 分钟${week.totalKm > 0 ? ` · ${week.totalKm} km` : ''} · ~${week.totalKcal} kcal，活跃 ${week.activeDays}/7 天`);
+    const timeText = week.timedCount === 0 ? '' : ` · ${week.totalMin} 分钟`;
+    const kcalText = week.estimatedCount === 0 ? '' : ` · ~${week.totalKcal} kcal`;
+    dayLines.push(`- 本周合计：${week.count} 次${timeText}${week.totalKm > 0 ? ` · ${week.totalKm} km` : ''}${kcalText}，活跃 ${week.activeDays}/7 天`);
     return dayLines.join('\n');
   }
 
   // ===== 内部存储方法 =====
 
   async _loadRecords() {
-    const raw = await this.fm.readFile(this.recordsPath);
+    return this._parseRecords(await this.fm.readFile(this.recordsPath));
+  }
+
+  _parseRecords(raw) {
     if (!raw) return [];
-    try {
-      const d = JSON.parse(raw);
-      return Array.isArray(d) ? d : [];
-    } catch {
-      return [];
-    }
+    const records = JSON.parse(raw);
+    if (!Array.isArray(records)) throw new Error('无法读取运动记录');
+    return records;
   }
 
-  async _saveRecords(records) {
-    await this.fm.writeFile(this.recordsPath, JSON.stringify(records));
-  }
-
-  // 单日 MD 重建：有记录写文件，无记录（全部撤销）删文件
-  async _writeDayMd(date) {
-    const path = `exercise/${date}.md`;
-    const records = (await this.getRecordsByDate(date)).sort((a, b) => (a.time || '').localeCompare(b.time || ''));
-    if (records.length === 0) {
-      await this.fm.deleteFile(path).catch(() => {});
-      return;
+  _recordWrites(records, dates) {
+    const writes = { [this.recordsPath]: JSON.stringify(records) };
+    for (const date of new Set(dates)) {
+      const day = records.filter(r => r.date === date).sort((a, b) => ExerciseManager.compareRecords(b, a));
+      writes[`exercise/${date}.md`] = day.length ? ExerciseManager.buildDayMd(date, day) : null;
     }
-    await this.fm.writeFile(path, ExerciseManager.buildDayMd(date, records));
+    return writes;
   }
 
   // ===== 工具方法 =====

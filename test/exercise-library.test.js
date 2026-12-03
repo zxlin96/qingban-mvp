@@ -52,7 +52,8 @@ describe('search', () => {
   test('中文别名检索：深蹲 → squat', () => {
     const r = ExerciseLibrary.search({ query: '深蹲' });
     assert.ok(r.length > 0);
-    assert.ok(r.some(e => e.name.toLowerCase().includes('squat')));
+    assert.equal(r[0].id, 'Barbell_Squat');
+    assert.equal(ExerciseLibrary.toCardModel(r[0].id).displayName, '杠铃深蹲');
   });
 
   test('中文器械别名：哑铃弯举', () => {
