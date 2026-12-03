@@ -3,7 +3,7 @@
 
 // ===== 版本号 =====
 // 每次发布修改版本号，App 启动时显示在顶栏，点击可查看 CHANGELOG
-const APP_VERSION = '3.34.1';
+const APP_VERSION = '3.35.0';
 const APP_VERSION_DATE = '2026-12-03';
 // 暴露版本到全局：启动诊断横幅据此判断新包是否真的加载到了最新代码
 window.__qbVersion = APP_VERSION;
@@ -12,8 +12,17 @@ window.__qbVersion = APP_VERSION;
 const ROLLOVER_PENDING_KEY = '.meta/rollover-pending.json';
 // 晚间草稿预生成标记与候选摘要，正式日报在跨天后提交
 const DRAFT_KEY = '.meta/daily-draft.json';
+const THEME_UPGRADE_KEY = 'qingban-theme-upgrade-335';
 
 const CHANGELOG = [
+  {
+    ver: '3.35.0', date: '2026-12-03',
+    items: [
+      '全 App 采用清新轻暖配色和统一的卡片、图标与弹层样式，聊天首页新增小芽欢迎卡和日常记录入口',
+      '运动页优先展示进行中的训练和近 7 天统计，常用时长可展开，修复窄屏和大字号下计时按钮换行',
+      '加入操作与保存反馈动效，识别和追问状态在聊天内呈现，适配系统减少动效设置'
+    ]
+  },
   {
     ver: '3.34.1', date: '2026-12-03',
     items: [
@@ -2440,13 +2449,14 @@ ${habits}
   static THEMES = ['dark', 'light', 'warm', 'fresh', 'glass', 'paper'];
   static THEME_LABELS = {
     dark: '深色科技', light: '浅色清新', warm: '暖调米黄',
-    fresh: '晨雾呼吸', glass: '暗色玻璃', paper: '暖纸手账'
+    fresh: '清新轻暖', glass: '暗色玻璃', paper: '暖纸手账'
   };
 
   initTheme() {
     const saved = localStorage.getItem('qingban-theme');
-    // 防御：旧版本/异常值回退默认主题，避免 setTheme 设出无变量定义的 data-theme
-    this.setTheme(App.THEMES.includes(saved) ? saved : 'dark');
+    const upgraded = localStorage.getItem(THEME_UPGRADE_KEY) === '1';
+    this.setTheme(upgraded && App.THEMES.includes(saved) ? saved : 'fresh');
+    if (!upgraded) localStorage.setItem(THEME_UPGRADE_KEY, '1');
   }
 
   // ===== 字体大小 =====
@@ -2488,16 +2498,18 @@ ${habits}
     document.documentElement.setAttribute('data-theme', theme);
     localStorage.setItem('qingban-theme', theme);
     this.currentTheme = theme;
+    const themeColor = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim();
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', themeColor);
     // 更新按钮 tooltip
     const btn = document.getElementById('themeBtn');
     if (btn) btn.title = `主题: ${App.THEME_LABELS[theme]}（点击切换）`;
   }
 
   cycleTheme() {
-    const idx = App.THEMES.indexOf(this.currentTheme || 'dark');
+    const idx = App.THEMES.indexOf(this.currentTheme || 'fresh');
     const next = App.THEMES[(idx + 1) % App.THEMES.length];
     this.setTheme(next);
-    this.addMessage('system', `已切换到「${App.THEME_LABELS[next]}」主题`);
+    this.showToast('已切换主题', App.THEME_LABELS[next], 'info');
   }
 
   // ===== 事件绑定 =====
@@ -2539,28 +2551,47 @@ ${habits}
     const fileInput = document.getElementById('fileInput');
     photoBtn.addEventListener('click', () => this.showPhotoMenu());
     fileInput.addEventListener('change', (e) => this.handlePhotoUpload(e));
+    document.getElementById('chatMessages').addEventListener('click', event => {
+      const action = event.target.closest('[data-welcome-action]')?.dataset.welcomeAction;
+      if (action === 'photo') this.showPhotoMenu();
+      if (action === 'exercise') this.showExercisePanel();
+      if (action === 'weight') {
+        if (!input.value.trim()) input.value = '今天体重 ';
+        this.autoResize(input);
+        input.focus();
+      }
+    });
 
     // 功能菜单 — 点击展开/关闭
-    document.getElementById('menuBtn').addEventListener('click', (e) => {
+    const menuButton = document.getElementById('menuBtn');
+    const menuDropdown = document.getElementById('menuDropdown');
+    const setMenuOpen = open => {
+      menuDropdown.style.display = open ? 'block' : 'none';
+      menuButton.setAttribute('aria-expanded', String(open));
+    };
+    menuButton.addEventListener('click', (e) => {
       e.stopPropagation();
-      const dd = document.getElementById('menuDropdown');
-      dd.style.display = dd.style.display === 'none' ? 'block' : 'none';
+      setMenuOpen(menuDropdown.style.display === 'none');
     });
-    document.addEventListener('click', () => {
-      document.getElementById('menuDropdown').style.display = 'none';
+    document.addEventListener('click', () => setMenuOpen(false));
+    menuDropdown.addEventListener('click', e => e.stopPropagation());
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && menuDropdown.style.display !== 'none') {
+        setMenuOpen(false);
+        menuButton.focus();
+      }
     });
-    document.getElementById('menuDropdown').addEventListener('click', (e) => e.stopPropagation());
 
     // 菜单项 — 主题切换
     document.getElementById('menuTheme').addEventListener('click', () => {
       this.cycleTheme();
-      document.getElementById('menuDropdown').style.display = 'none';
+      setMenuOpen(false);
     });
 
     // 菜单项 — 字体大小
     document.getElementById('menuFont').addEventListener('click', (e) => {
       e.stopPropagation();
-      document.getElementById('menuDropdown').style.display = 'none';
+      setMenuOpen(false);
       this.toggleFontPopover();
     });
     document.getElementById('fontPopover').addEventListener('click', (e) => e.stopPropagation());
@@ -2576,7 +2607,7 @@ ${habits}
 
     // 菜单项 — 查看上下文
     document.getElementById('menuContext').addEventListener('click', () => {
-      document.getElementById('menuDropdown').style.display = 'none';
+      setMenuOpen(false);
       this.showContext();
     });
     document.getElementById('closeContext').addEventListener('click', () => {
@@ -2590,7 +2621,7 @@ ${habits}
 
     // 菜单项 — 模型设置
     document.getElementById('menuSettings').addEventListener('click', () => {
-      document.getElementById('menuDropdown').style.display = 'none';
+      setMenuOpen(false);
       this.showSettings();
     });
     document.getElementById('closeSettings').addEventListener('click', () => {
@@ -2610,7 +2641,7 @@ ${habits}
 
     // 菜单项 — 提醒设置（阶段四 · 主动陪伴）
     document.getElementById('menuReminders').addEventListener('click', () => {
-      document.getElementById('menuDropdown').style.display = 'none';
+      setMenuOpen(false);
       this.showReminders();
     });
     document.getElementById('closeReminders').addEventListener('click', () => {
@@ -2625,7 +2656,7 @@ ${habits}
 
     // 菜单项 — 蓝牙体脂秤（AFU-BH-TZ-B1 沃莱）
     document.getElementById('menuScale').addEventListener('click', () => {
-      document.getElementById('menuDropdown').style.display = 'none';
+      setMenuOpen(false);
       this.openScalePanel();
     });
     document.getElementById('scaleCloseBtn').addEventListener('click', () => this.closeScalePanel());
@@ -2643,7 +2674,7 @@ ${habits}
 
     // 菜单项 — 每日结算设置
     document.getElementById('menuSettlement').addEventListener('click', () => {
-      document.getElementById('menuDropdown').style.display = 'none';
+      setMenuOpen(false);
       this.showSettlement();
     });
     document.getElementById('closeSettlement').addEventListener('click', () => {
@@ -2659,14 +2690,14 @@ ${habits}
 
     // 菜单项 — Token 用量
     document.getElementById('menuToken').addEventListener('click', () => {
-      document.getElementById('menuDropdown').style.display = 'none';
+      setMenuOpen(false);
       const bar = document.getElementById('tokenBar');
       bar.style.display = bar.style.display === 'none' ? 'block' : 'none';
     });
 
     // 菜单项 — 更新日志
     document.getElementById('menuChangelog').addEventListener('click', () => {
-      document.getElementById('menuDropdown').style.display = 'none';
+      setMenuOpen(false);
       this.showChangelog();
     });
     document.getElementById('closeChangelog').addEventListener('click', () => {
@@ -2680,7 +2711,7 @@ ${habits}
 
     // 菜单项 — 重建索引
     document.getElementById('menuRebuild').addEventListener('click', () => {
-      document.getElementById('menuDropdown').style.display = 'none';
+      setMenuOpen(false);
       if (confirm('确定要重建 INDEX.md 索引文件吗？\n\n这会重新扫描所有 MD 文件并更新索引，不会删除任何数据。')) {
         this.rebuildIndex();
       }
@@ -2688,7 +2719,7 @@ ${habits}
 
     // 菜单项 — 刷新习惯总结
     document.getElementById('menuRefreshHabits').addEventListener('click', () => {
-      document.getElementById('menuDropdown').style.display = 'none';
+      setMenuOpen(false);
       if (confirm('确定要刷新习惯总结吗？\n\n这将读取近 21 天的对话记录，让 AI 重新分析并更新你的习惯档案。\n已有习惯档案会被覆盖更新。')) {
         this.refreshHabits();
       }
@@ -2696,7 +2727,7 @@ ${habits}
 
     // 菜单项 — 重置数据
     document.getElementById('menuReset').addEventListener('click', () => {
-      document.getElementById('menuDropdown').style.display = 'none';
+      setMenuOpen(false);
       if (confirm('确定要重置所有数据吗？\n\n这将清除全部对话历史、饮食记录、身体指标等数据，且无法恢复！')) {
         this.resetData();
       }
@@ -2704,7 +2735,7 @@ ${habits}
 
     // 菜单项 — 模拟次日
     document.getElementById('menuNextDay').addEventListener('click', () => {
-      document.getElementById('menuDropdown').style.display = 'none';
+      setMenuOpen(false);
       if (confirm('确定要模拟次日吗？\n\n这将触发跨天总结流程，保存当前对话并开始新的一天。')) {
         this.advanceDay();
       }
@@ -2712,7 +2743,7 @@ ${habits}
 
     // 菜单项 — 数据备份
     document.getElementById('menuBackup').addEventListener('click', () => {
-      document.getElementById('menuDropdown').style.display = 'none';
+      setMenuOpen(false);
       this._openBackupPanel();
     });
     document.getElementById('closeBackup').addEventListener('click', () => {
@@ -2758,7 +2789,7 @@ ${habits}
 
     // 菜单项 — 日历（日期徽章已从顶栏移入功能菜单）
     document.getElementById('menuCalendar').addEventListener('click', () => {
-      document.getElementById('menuDropdown').style.display = 'none';
+      setMenuOpen(false);
       this.showCalendar();
     });
     document.getElementById('closeCalendar').addEventListener('click', () => {
@@ -2795,7 +2826,7 @@ ${habits}
 
     // 菜单项 — Auto Dream — 生成周报/月报/模式分析（已从顶栏移入功能菜单）
     document.getElementById('menuAutoDream').addEventListener('click', () => {
-      document.getElementById('menuDropdown').style.display = 'none';
+      setMenuOpen(false);
       this.runAutoDream();
     });
 
@@ -2865,8 +2896,11 @@ ${habits}
       });
     });
 
-    // 宠物面板：顶栏按钮打开，面板内容动态重绘后继续使用事件委托
-    document.getElementById('quickPetBtn').addEventListener('click', () => this.showPetPanel());
+    // 更多菜单打开宠物面板
+    document.getElementById('quickPetBtn').addEventListener('click', () => {
+      setMenuOpen(false);
+      this.showPetPanel();
+    });
     document.getElementById('closePet').addEventListener('click', () => {
       document.getElementById('petOverlay').style.display = 'none';
     });
@@ -2877,8 +2911,10 @@ ${habits}
     });
     document.getElementById('petContent').addEventListener('click', (e) => this._onPetContentClick(e));
 
-    // 修仙面板（v3.27.0）：顶栏按钮 → 打开；面板内容动态重绘 → 事件委托
-    document.getElementById('quickCultBtn').addEventListener('click', () => this.showCultPanel());
+    document.getElementById('quickCultBtn').addEventListener('click', () => {
+      setMenuOpen(false);
+      this.showCultPanel();
+    });
     document.getElementById('closeCult').addEventListener('click', () => {
       document.getElementById('cultOverlay').style.display = 'none';
     });
@@ -2945,7 +2981,6 @@ ${habits}
     const input = document.getElementById('messageInput');
     const text = overrideText !== null ? String(overrideText) : input.value.trim();
     const hasPhotos = overrideText === null && this.pendingPhotos.length > 0;
-    this._reqIsImg = hasPhotos;
     const sentPhotos = hasPhotos ? [...this.pendingPhotos] : [];
     if (!text && !hasPhotos) return;
 
@@ -3331,7 +3366,6 @@ ${habits}
     const ensureBubble = () => {
       if (bubble) return bubble;
       this._clearProcessingWatchdog();
-      this._hideReqStatus();
       this.hideTyping();
       bubble = this._createStreamingMessage();
       return bubble;
@@ -3455,22 +3489,21 @@ ${habits}
 
     const menu = document.createElement('div');
     menu.id = 'photoMenu';
-    menu.style.cssText = `position:fixed;z-index:9999;background:var(--bg2);border:1px solid var(--rule);border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,0.2);overflow:hidden;min-width:140px;`;
+    menu.className = 'photo-menu';
     // 定位在拍照按钮上方
     menu.style.left = rect.left + 'px';
     menu.style.bottom = (window.innerHeight - rect.top + 6) + 'px';
 
     const makeItem = (label, icon, action) => {
-      const item = document.createElement('div');
-      item.style.cssText = 'display:flex;align-items:center;gap:8px;padding:11px 16px;cursor:pointer;font-size:13px;color:var(--ink);transition:background 0.15s;';
-      item.innerHTML = `<svg class="ico"><use href="#${icon}"/></svg><span>${label}</span>`;
-      item.addEventListener('mouseenter', () => { item.style.background = 'var(--bg3)'; });
-      item.addEventListener('mouseleave', () => { item.style.background = 'transparent'; });
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'menu-item';
+      item.innerHTML = `<svg class="ico" aria-hidden="true"><use href="#${icon}"/></svg><span>${label}</span>`;
       item.addEventListener('click', () => { menu.remove(); action(); });
       return item;
     };
 
-    menu.appendChild(makeItem('📸 拍餐照 · 一键记录', 'icon-camera', () => this.openCamera(true)));
+    menu.appendChild(makeItem('拍餐照 · 一键记录', 'icon-camera', () => this.openCamera(true)));
     menu.appendChild(makeItem('拍照', 'icon-camera', () => this.openCamera(false)));
     menu.appendChild(makeItem('从相册选择', 'icon-folder', () => document.getElementById('fileInput').click()));
 
@@ -3713,12 +3746,15 @@ ${habits}
   }
 
   showTyping() {
+    if (document.getElementById('typingIndicator')) return;
     const container = document.getElementById('chatMessages');
     const div = document.createElement('div');
     div.className = 'typing';
     div.id = 'typingIndicator';
-    div.innerHTML = '<span></span><span></span><span></span><span class="typing-wait"></span>';
+    div.setAttribute('role', 'status');
+    div.innerHTML = '<span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span><span class="typing-wait">准备回复</span>';
     container.appendChild(div);
+    this._showReqStatus();
     container.scrollTop = container.scrollHeight;
   }
 
@@ -3757,24 +3793,17 @@ ${habits}
     }
   }
 
-  showWelcome() {
+  showWelcome({ name = '', details = '' } = {}) {
     const container = document.getElementById('chatMessages');
-    const empty = container.querySelector('.empty-chat');
-    if (empty) empty.remove();
-
-    // 检查是否已有消息
     if (container.children.length > 0) return;
-
-    const welcomeText = `你好呀！我是**轻伴**，你的 AI 减肥陪伴助手
-
-你可以试试：
-- 点击下方的彩色按钮**模拟拍照**记录饮食
-- 输入"今天**81.5kg**"记录体重
-- 问我"**能吃花生吗**"
-- 之后输入"**昨天吃了什么**"来回忆记录
-
-所有数据都以 MD 文件存储在本地，左侧可以查看文件树。`;
-    this.addMessage('assistant', welcomeText);
+    const welcome = document.getElementById('chatWelcomeTemplate').content.cloneNode(true);
+    if (name) welcome.querySelector('h1').textContent = `${name}，今天想记点什么？`;
+    if (details) {
+      const goal = welcome.querySelector('.chat-welcome-goal');
+      goal.textContent = details;
+      goal.hidden = false;
+    }
+    container.appendChild(welcome);
   }
 
   // ===== 工具日志渲染 =====
@@ -4153,9 +4182,6 @@ ${habits}
 
   // ===== 首次使用引导 =====
   async showOnboarding() {
-    // 先显示一条欢迎引导消息
-    this.addMessage('assistant', `你好呀！我是**轻伴**，你的 AI 减肥陪伴助手 🌿\n\n第一次见面，先让我了解一下你的基本情况，这样我才能给你更精准的建议。`);
-    
     const profile = await this.showResetModal(true);
     if (!profile) {
       // 用户跳过引导 → 用默认档案，标记已引导
@@ -4457,28 +4483,10 @@ updated: ${profile.startDate}
 
   // 个性化欢迎语
   showPersonalizedWelcome(p, bmi, bmr) {
-    const container = document.getElementById('chatMessages');
-    const empty = container.querySelector('.empty-chat');
-    if (empty) empty.remove();
-    if (container.children.length > 0) return;
-
-    const namePart = p.name ? `**${p.name}**` : '你好';
-    const diff = (p.weight - p.goalWeight).toFixed(1);
-    const welcome = `${namePart}，我是**轻伴**，你的 AI 减肥陪伴助手 🌿
-
-我已经为你建立了专属档案：
-- 当前 **${p.weight}kg** → 目标 **${p.goalWeight}kg**（需减重 ${diff}kg）
-- BMI **${bmi}** · 基础代谢约 **${bmr} kcal**
-- 目标日期：${p.goalDate}
-
-你可以试试：
-- 点击下方彩色按钮**模拟拍照**记录饮食
-- 输入"今天 **${p.weight}kg**"确认初始体重
-- 问我"**能吃什么**"或查某种食物是否安全
-- 之后输入"**昨天吃了什么**"来回忆记录
-
-所有数据都以 MD 文件存储在本地，左侧文件树可查看。一起加油吧！`;
-    this.addMessage('assistant', welcome);
+    this.showWelcome({
+      name: p.name,
+      details: `${p.weight} → ${p.goalWeight} kg · 目标日期 ${p.goalDate}\nBMI ${bmi} · 基础代谢约 ${bmr} kcal`
+    });
   }
 
   // ===== 上下文信息 =====
@@ -5453,6 +5461,7 @@ updated: ${profile.startDate}
   async showExercisePanel() {
     document.getElementById('exerciseOverlay').style.display = 'flex';
     await this._renderExercisePanel();
+    document.getElementById('exerciseHome').scrollTop = 0;
     this._startExerciseTimerTick();
   }
 
@@ -5495,39 +5504,45 @@ updated: ${profile.startDate}
       this._exerciseRenderedStop = this._exerciseStopResult;
     }
 
-    // 快捷记录区（预设 chips → 时长档位 + 计时入口）
     const quickArea = document.getElementById('exerciseQuickArea');
-    quickArea.innerHTML = presets.map(p => `
-      <div class="exercise-preset-row">
-        <span class="exercise-preset-name"><span class="exercise-preset-icon">${p.icon}</span>${escapeHtml(p.name)}</span>
-        ${p.quickMins.map(m => `<button class="exercise-quick-btn" data-preset-id="${p.id}" data-min="${m}">+${m}分钟</button>`).join('')}
-        <button class="exercise-preset-timer-btn" data-timer-preset-id="${p.id}">▶ 计时</button>
-      </div>
-    `).join('');
+    const openPresets = new Set([...quickArea.querySelectorAll('details[open]')].map(item => item.dataset.presetId));
+    quickArea.innerHTML = presets.map((preset, index) => {
+      const minutesButton = minutes => `<button type="button" class="btn exercise-quick-btn" data-preset-index="${index}" data-min="${minutes}">＋${minutes} 分钟</button>`;
+      const extraMinutes = [...new Set(preset.quickMins)].filter(minutes => minutes !== preset.defaultMin);
+      const safeId = escapeHtml(preset.id).replaceAll('"', '&quot;');
+      return `
+        <article class="exercise-preset-row">
+          <h3 class="exercise-preset-name">${ExercisePanel.activityBadge(preset.typeKey)}${escapeHtml(preset.name)}</h3>
+          <div class="exercise-preset-actions">
+            ${minutesButton(preset.defaultMin)}
+            <button type="button" class="btn exercise-preset-timer-btn" data-timer-preset-index="${index}">计时</button>
+          </div>
+          ${extraMinutes.length ? `<details class="exercise-preset-durations" data-preset-id="${safeId}"${openPresets.has(preset.id) ? ' open' : ''}>
+            <summary>更多时长<svg class="ico" aria-hidden="true"><use href="#icon-chevron-down"/></svg></summary>
+            <div class="exercise-preset-options">${extraMinutes.map(minutesButton).join('')}</div>
+          </details>` : ''}
+        </article>`;
+    }).join('');
 
     quickArea.querySelectorAll('.exercise-quick-btn').forEach(btn => {
-      btn.addEventListener('click', async (e) => {
-        const preset = presets.find(p => p.id === e.target.dataset.presetId);
-        if (!preset) return;
-        e.target.disabled = true;
+      btn.addEventListener('click', async () => {
+        const preset = presets[Number(btn.dataset.presetIndex)];
+        btn.disabled = true;
         try {
           await this._addExerciseRecord({
             name: preset.name, icon: preset.icon, typeKey: preset.typeKey,
-            durationMin: Number(e.target.dataset.min), source: 'quick'
+            durationMin: Number(btn.dataset.min), source: 'quick'
           });
         } catch (error) {
           this._showExerciseFeedback('运动记录保存失败', error.message, 'error');
         } finally {
-          e.target.disabled = false;
+          btn.disabled = false;
         }
       });
     });
 
     quickArea.querySelectorAll('.exercise-preset-timer-btn').forEach(btn => {
-      btn.addEventListener('click', async (e) => {
-        const preset = presets.find(p => p.id === e.target.dataset.timerPresetId);
-        if (preset) await this._startExerciseTimer(preset);
-      });
+      btn.addEventListener('click', () => this._startExerciseTimer(presets[Number(btn.dataset.timerPresetIndex)]));
     });
   }
 
@@ -5547,10 +5562,10 @@ updated: ${profile.startDate}
         <div class="exercise-timer-display">
           <span class="exercise-timer-time" id="exerciseTimerTime">${ExerciseTracker.formatElapsed(running.elapsedMs)}</span>
           ${distText ? `<span class="exercise-timer-dist" id="exerciseTimerDist">${distText}</span>` : ''}
-          <span class="exercise-timer-name">${running.icon} ${escapeHtml(running.name)}${running.gpsEnabled ? ' · GPS 测距中' : ' · 仅计时'}</span>
+          <span class="exercise-timer-name">${escapeHtml(running.name)}${running.gpsEnabled ? ' · GPS 测距中' : ' · 仅计时'}</span>
         </div>
         <div class="exercise-timer-actions">
-          <button class="btn accent" id="exerciseTimerStop">■ 结束并记录</button>
+          <button class="btn accent" id="exerciseTimerStop">结束并记录</button>
           <button class="btn" id="exerciseTimerCancel">取消</button>
         </div>
         ${running.gpsEnabled ? '<div class="exercise-timer-hint">熄屏后 GPS 会暂停，建议亮屏运动；距离结束后可手动修改。</div>' : ''}`;
@@ -5565,7 +5580,7 @@ updated: ${profile.startDate}
     }
 
     if (stopResult) {
-      card.className = 'exercise-timer-card';
+      card.className = 'exercise-timer-card awaiting-save';
       card.innerHTML = `
         <div class="exercise-save-form">
           <div class="exercise-save-row">
@@ -5620,8 +5635,11 @@ updated: ${profile.startDate}
     card.className = 'exercise-timer-card';
     card.innerHTML = `
       <div class="exercise-timer-idle">
-        <span>⏱️ 秒表计时（户外运动自动 GPS 测距）</span>
-        <button class="btn" id="exerciseTimerStartFree">自由计时</button>
+        <div class="exercise-timer-intro">
+          <span class="icon-badge tone-blue"><svg class="ico" aria-hidden="true"><use href="#icon-stopwatch"/></svg></span>
+          <div><strong>秒表计时</strong><p>常用户外运动可用 GPS 测距</p></div>
+        </div>
+        <button class="btn" id="exerciseTimerStartFree" type="button">自由计时</button>
       </div>`;
     document.getElementById('exerciseTimerStartFree').addEventListener('click', () => this._startExerciseTimer(null));
   }
@@ -5644,6 +5662,7 @@ updated: ${profile.startDate}
         : '定位不可用，距离可结束后手动填写', 'info');
     }
     await this._renderExercisePanel();
+    document.getElementById('exerciseHome').scrollTop = 0;
     this._startExerciseTimerTick();
   }
 
@@ -7023,26 +7042,21 @@ ${dayLog || '（昨日无修行动态）'}
     const container = document.getElementById('notifBannerContainer');
 
     const icons = {
-      water: '💧',
-      meal: '🍽️',
-      exercise: '🏃',
-      weight: '⚖️',
-      sleep: '😴',
-      report: '📊',
-      custom: '🔔'
+      water: 'bell', meal: 'bowl', exercise: 'runner', weight: 'scale',
+      sleep: 'moon', report: 'chart', custom: 'bell'
     };
-    const icon = icons[notif.type] || icons.custom;
+    const type = Object.hasOwn(icons, notif.type) ? notif.type : 'custom';
 
     const banner = document.createElement('div');
-    banner.className = `notif-banner type-${notif.type || 'custom'}`;
+    banner.className = `notif-banner type-${type}`;
     banner.innerHTML = `
-      <div class="notif-icon">${icon}</div>
+      <div class="notif-icon"><svg class="ico" aria-hidden="true"><use href="#icon-${icons[type]}"/></svg></div>
       <div class="notif-body">
-        <div class="notif-title">${notif.title}</div>
-        <div class="notif-message">${notif.message}</div>
+        <div class="notif-title">${escapeHtml(notif.title)}</div>
+        <div class="notif-message">${escapeHtml(notif.message)}</div>
         <div class="notif-meta">${new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}</div>
       </div>
-      <button class="notif-close" title="关闭">×</button>
+      <button class="notif-close" type="button" title="关闭提醒" aria-label="关闭提醒"><svg class="ico" aria-hidden="true"><use href="#icon-close"/></svg></button>
     `;
 
     // 关闭按钮
@@ -7068,6 +7082,7 @@ ${dayLog || '（昨日无修行动态）'}
     card.className = 'ask-user-card';
     card.setAttribute('aria-label', '轻伴的追问');
     card.innerHTML = `
+      <p class="ask-user-wait" role="status">等待你的回答</p>
       <div class="ask-user-header">
         <p class="ask-user-title"></p>
         <button type="button" class="ask-user-skip">跳过</button>
@@ -7091,6 +7106,7 @@ ${dayLog || '（昨日无修行动态）'}
       const finish = value => {
         if (answered) return;
         answered = true;
+        card.querySelector('.ask-user-wait').remove();
         skip.remove();
         choices.remove();
         input?.parentElement.remove();
@@ -7226,13 +7242,12 @@ ${dayLog || '（昨日无修行动态）'}
       this._clearProcessingWatchdog();
       this._reqStage = null;
       if (this._reqTimer) { clearInterval(this._reqTimer); this._reqTimer = null; }
-      this._hideReqStatus();
       input.removeAttribute('data-processing');
       input.focus();
     }
   }
 
-  // 请求进行中状态条（每秒刷新一次已等待秒数 + 当前阶段）
+  // 在当前聊天轮次显示识别和生成状态
   _showReqStatus() {
     if (!this.isProcessing || this._reqStage === 'waiting-user') return;
     // 监听「请求已真正发出」事件，区分「前端准备」与「等服务端返回」两个阶段
@@ -7241,25 +7256,14 @@ ${dayLog || '（昨日无修行动态）'}
       window.addEventListener('qb-llm-stage', (e) => {
         if (this.isProcessing && this._reqStage !== 'waiting-user' && e.detail?.stage === 'sent') {
           this._reqStage = 'waiting-server';
-          if (e.detail.hasImages !== undefined) this._reqIsImg = e.detail.hasImages;
           this._showReqStatus();
         }
       });
     }
-    const sec = this._reqStarted ? Math.round((Date.now() - this._reqStarted) / 1000) : 0;
-    // 三阶段：识别图片中（图片预识别）→ 等待响应（请求已发出）→ 准备中（本地处理）
-    const recognizing = this._reqStage === 'recognizing';
-    const img = recognizing ? '🔍 ' : (this._reqIsImg ? '🖼️ ' : '');
-    const stageTxt = recognizing ? '识别图片中' : (this._reqStage === 'waiting-server' ? '等待响应' : '准备中');
-    // 等待秒数融入 typing 指示器（聊天气泡风格），不再用独立浮动黑条
-    const el = document.getElementById('typingIndicator');
-    if (!el) return;
-    const wait = el.querySelector('.typing-wait');
-    if (wait) wait.textContent = `${img}${stageTxt} · ${sec}s`;
-  }
-
-  _hideReqStatus() {
-    // 等待文字随 typing 指示器一起由 hideTyping() 移除，此处无需操作
+    const stages = { recognizing: '正在识别照片', 'waiting-server': '正在生成回复' };
+    const label = stages[this._reqStage] || '准备回复';
+    const wait = document.querySelector('#typingIndicator .typing-wait');
+    if (wait && wait.textContent !== label) wait.textContent = label;
   }
 
   // 显示进度遮罩

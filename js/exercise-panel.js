@@ -4,6 +4,10 @@ import { escapeHtml } from './md-render.js';
 
 const attr = value => escapeHtml(value ?? '').replaceAll('"', '&quot;');
 const PAGE_SIZE = 30;
+const ACTIVITY_ICONS = {
+  walk: 'runner', run: 'runner', hike: 'runner', gym: 'dumbbell',
+  basketball: 'ball', badminton: 'ball'
+};
 
 export class ExercisePanel {
   constructor(manager, addRecord, reportError) {
@@ -27,6 +31,11 @@ export class ExercisePanel {
 
     this.startButton.addEventListener('click', () => this.startStrength());
     document.getElementById('exerciseManualAdd').addEventListener('click', () => this.renderAddChoices());
+    document.getElementById('exerciseJumpHistory').addEventListener('click', () => {
+      const heading = document.getElementById('exerciseHistoryTitle');
+      heading.focus({ preventScroll: true });
+      heading.scrollIntoView({ block: 'start' });
+    });
     for (const field of [this.days, this.type]) {
       field.addEventListener('change', () => {
         this.visibleCount = PAGE_SIZE;
@@ -53,6 +62,12 @@ export class ExercisePanel {
     ).join('');
   }
 
+  static activityBadge(typeKey) {
+    const icon = Object.hasOwn(ACTIVITY_ICONS, typeKey) ? ACTIVITY_ICONS[typeKey] : 'stopwatch';
+    const tone = icon === 'ball' ? ' tone-apricot' : icon === 'dumbbell' ? ' tone-blue' : '';
+    return `<span class="icon-badge${tone}"><svg class="ico" aria-hidden="true"><use href="#icon-${icon}"/></svg></span>`;
+  }
+
   async refresh() {
     const version = ++this.refreshSequence;
     const [records, draft] = await Promise.all([this.manager.getHistory(), this.manager.getStrengthDraft()]);
@@ -60,8 +75,17 @@ export class ExercisePanel {
     this.records = records;
     const summary = document.getElementById('exerciseDraftSummary');
     summary.hidden = !draft;
-    summary.textContent = draft ? `${draft.date} · 力量训练草稿` : '';
-    this.startButton.textContent = draft ? '继续力量训练' : '开始力量训练';
+    document.getElementById('exerciseCurrent').classList.toggle('has-draft', !!draft);
+    const date = document.getElementById('exerciseDraftDate');
+    date.dateTime = draft?.date || '';
+    date.textContent = draft?.date || '';
+    this.startButton.querySelector('span').textContent = draft ? '继续力量训练' : '开始力量训练';
+    const today = this.manager._getToday();
+    const weekStart = this.manager._addDays(today, -6);
+    const week = ExerciseManager.summarize(records.filter(record => record.date >= weekStart && record.date <= today));
+    document.getElementById('exerciseWeekCount').textContent = week.count;
+    document.getElementById('exerciseWeekDays').textContent = week.activeDays;
+    document.getElementById('exerciseWeekTime').textContent = week.timedCount ? week.totalMin : '—';
     this.renderHistory();
   }
 
@@ -70,7 +94,12 @@ export class ExercisePanel {
     heading.textContent = title;
     const details = document.createElement('span');
     details.textContent = message;
-    this.feedback.replaceChildren(heading, details);
+    const text = document.createElement('div');
+    text.append(heading, details);
+    const icon = document.createElement('span');
+    icon.className = 'exercise-feedback-icon icon-badge';
+    icon.innerHTML = `<svg class="ico" aria-hidden="true"><use href="#icon-${type === 'success' ? 'check' : type === 'error' ? 'warn' : 'stopwatch'}"/></svg>`;
+    this.feedback.replaceChildren(icon, text);
     this.feedback.classList.toggle('error', type === 'error');
     this.feedback.hidden = false;
     clearTimeout(this.feedbackTimer);
@@ -111,7 +140,7 @@ export class ExercisePanel {
       && (!this.type.value || r.typeKey === this.type.value));
     const stats = ExerciseManager.buildProgress(records);
     const minutes = stats.timedCount ? `${stats.totalMin} 分钟` : '未记录';
-    let progress = `
+    let progress = this.days.value === '7' && !this.type.value ? '' : `
       <div class="exercise-overview">
         <div><strong>${stats.count} 次</strong><span>运动次数</span></div>
         <div><strong>${stats.activeDays} 天</strong><span>活跃天数</span></div>
@@ -150,7 +179,8 @@ export class ExercisePanel {
       if (record.time) values.unshift(record.time);
       groups.get(record.date).push(`
         <button type="button" class="exercise-record-row" data-record="${index}">
-          <span class="exercise-record-main">${escapeHtml(record.icon)} ${escapeHtml(record.name)}
+          ${ExercisePanel.activityBadge(record.typeKey)}
+          <span class="exercise-record-main">${escapeHtml(record.name)}
             <span class="exercise-record-metrics">${escapeHtml(values.join(' · '))}</span>
           </span>
           <span aria-hidden="true">›</span>
@@ -187,7 +217,7 @@ export class ExercisePanel {
       </div>`).join('') || '';
     this.showEditor('训练明细', `
       <div class="exercise-detail">
-        <h3>${escapeHtml(record.icon)} ${escapeHtml(record.name)}</h3>
+        <h3 class="panel-heading">${ExercisePanel.activityBadge(record.typeKey)} ${escapeHtml(record.name)}</h3>
         <p>${escapeHtml(record.date)} ${escapeHtml(record.time || '')} · ${ExerciseManager.intensityLabel(record.intensity)}强度</p>
         <p>${escapeHtml(ExercisePanel.recordMetrics(record).join(' · '))}</p>
         ${record.note ? `<p class="exercise-note">${escapeHtml(record.note)}</p>` : ''}

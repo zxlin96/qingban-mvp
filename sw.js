@@ -9,7 +9,7 @@
 //
 // CACHE_VERSION 说明：网络优先策略下缓存永不先行，版本号仅用于发版时清理旧缓存
 // （避免文件改名/删除后留下孤儿条目）。发版时可顺手更新，忘了也不影响正确性。
-const CACHE_VERSION = '3.34.1';
+const CACHE_VERSION = '3.35.0';
 const CACHE_NAME = 'qingban-' + CACHE_VERSION;
 
 self.addEventListener('install', () => self.skipWaiting());
@@ -29,7 +29,8 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/')) return;
 
-  const cacheable = url.pathname === '/' || /\.(html?|css|js|png|svg|ico|json|woff2?)$/.test(url.pathname);
+  const cacheable = url.pathname === '/' || /\.(html?|css|js|png|svg|ico|json|woff2?)$/.test(url.pathname)
+    || /\/images\/qingban-sprout(?:-avatar)?\.webp$/.test(url.pathname);
 
   event.respondWith(
     fetch(req).then((resp) => {
