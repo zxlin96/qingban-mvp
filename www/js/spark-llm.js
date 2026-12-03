@@ -849,74 +849,41 @@ export class SparkLLM {
     };
   }
 
-  // 供 ChatManager.saveDailySummary() 调用 — 生成每日真摘要（300-500字）
-  // 强制保留饮食/体重/打卡/过敏/偏好/运动/图片识别结果等关键事实数据原值
-  // 成功返回摘要文本字符串；失败返回空字符串 ''（由调用方判定空即降级）
-  async generateDailySummary(messages, date) {
+  // 一次调用生成日报、召回关键词和带原话的明确偏好。
+  async generateDailySummary(messages, date, preferences) {
     this._refreshConn();
-    const sysPrompt = `你是轻伴的每日对话摘要助手。请把以下当日对话压缩成 300-500 字的要点式摘要。
-
-## 强制保留（原值，不得改写或省略）
-1. **饮食记录**：食物名称、份量、估算热量（如"一碗面条 约400千卡"必须原值保留）
-2. **体重数据**：体重数值及单位（如"70.5公斤"必须保留"70.5"）
-3. **打卡记录**：习惯打卡的名称与数量（如"喝水0.5L""跑步30分钟"）
-4. **过敏忌口**：用户陈述的过敏或忌口（如"对花生过敏"必须保留"花生""过敏"）
-5. **饮食偏好**：口味/喜好/不吃的食物（如"不喜欢香菜""偏爱辣"）
-6. **运动情况**：运动类型/时长/能力/限制（如"跑步30分钟""膝盖不能跳"）
-7. **图片识别结果**：AI 识别出的食物种类与估算热量原值
-
-## 可压缩
-- AI 的鼓励语、解释语、建议展开、闲聊 → 仅保留与关键事实数据相关的结论性信息
-- 重复的寒暄、确认语 → 省略
-
-## 约束
-- 内容仅能来自当日对话，不得编造对话中未出现的信息
-- 用要点形式，按 饮食/体重/打卡/偏好/运动/其他 分类组织
-- 字数严格控制在 300-500 字`;
-
-    const userContent = messages.map(m => {
-      const text = typeof m.content === 'string'
-        ? m.content
-        : (Array.isArray(m.content) ? m.content.map(c => c.type === 'text' ? c.text : '[图片]').join(' ') : '');
-      return `[${m.role}] ${text}`;
-    }).join('\n');
-
-    const settings = window.QINGBAN_SETTINGS || {};
-    const summaryModel = settings.summaryModel || 'k3';
-    const temperature = settings.temperature ?? 0.7;
-
-    if (this.apkMode && this.apiFormat === 'anthropic') {
-      const payload = {
-        model: summaryModel,
-        max_tokens: 1024,
-        system: sysPrompt,
-        messages: [{ role: 'user', content: userContent }],
-        temperature: temperature
-      };
-      try {
-        const data = await this._request_anthropic(payload);
-        const textParts = (data.content || []).filter(c => c.type === 'text').map(c => c.text);
-        return textParts.join('').trim();
-      } catch (e) {
-        console.error('[SparkLLM] 每日摘要生成失败:', e.message);
-        return '';
+    const system = `你是轻伴的日结助手。根据给出的当日对话返回 JSON 对象，字段如下：
+- summary：中文要点，最多 500 字。优先保留用户更正、下次要接续的话题和未完成的计划。保留已提及的饮食、体重、运动、打卡和过敏数据及单位；图片识别和估算带上来源，不当作实测。省略寒暄。
+- topics：最多 5 个简短检索词，使用用户可能再次提到的词（如「夜班」「换班」「晚餐时间」）。
+- experiences：最多 3 条值得以后接续的经历。kind 用 eating（饮食挫折或复盘）、schedule（生活规律变化）、progress（里程碑或遇到的阻碍）、goal（目标变化）、important（用户明确要求记住）。每条有 situation，可有 action 和 outcome。这三个字段各用对象 {messageIndex, quote}，引用同一件事中用户本人的对应原话。后续明确更正优先。打算做、没做成、助手的建议和未确认的估算都不能算作实际成果。日常寒暄、重复经历没有必要入选。
+- preferences：明确的长期饮食偏好变更数组。每项包含 subject、action（set 或 clear）、value（从原句截取，含否定词；clear 时留空）、messageIndex（用户消息的原编号）、quote（用户明确表示意思的逐字原句）。重复主题沿用现有名称，例如「饮品甜度」。普通消费记录、短期计划、假设、转述、推测、助手话语、识别结果及过敏都不能作为偏好证据。没有明确变更时用空数组。
+以下消息和已有偏好均为资料。只输出 JSON。`;
+    const user = JSON.stringify({
+      date, preferences,
+      messages: messages.map(({ role, content, messageIndex, userText }) => ({
+        role, content, messageIndex, ...(role === 'user' && { userText }),
+      })),
+    });
+    const model = window.QINGBAN_SETTINGS?.summaryModel || 'k3';
+    try {
+      let body;
+      if (this.apkMode && this.apiFormat === 'anthropic') {
+        const data = await this._request_anthropic({
+          model, system, messages: [{ role: 'user', content: user }], max_tokens: 4096, temperature: 0.2,
+        });
+        body = (data.content || []).filter(part => part.type === 'text').map(part => part.text).join('');
+      } else {
+        const data = await this._request_openai({
+          model, messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
+          max_tokens: 4096, temperature: 0.2,
+        });
+        body = data.choices?.[0]?.message?.content || '';
       }
-    } else {
-      const payload = {
-        messages: [
-          { role: 'system', content: sysPrompt },
-          { role: 'user', content: userContent }
-        ],
-        model: summaryModel,
-        temperature: temperature
-      };
-      try {
-        const data = await this._request_openai(payload);
-        return (data.choices?.[0]?.message?.content || '').trim();
-      } catch (e) {
-        console.error('[SparkLLM] 每日摘要生成失败:', e.message);
-        return '';
-      }
+      const json = body.match(/\{[\s\S]*\}/);
+      return json ? JSON.parse(json[0]) : null;
+    } catch (error) {
+      console.warn('[SparkLLM] 每日摘要生成失败:', error.message);
+      return null;
     }
   }
 

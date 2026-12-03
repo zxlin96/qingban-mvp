@@ -1,6 +1,12 @@
 // chat-manager.js
 // 对话管理器 — 维护消息历史、上下文压缩、每日摘要
 
+import {
+  dailyIndexSummary, dailyMessages, mergePreferences, PREFERENCES_PATH,
+  snapshotSignature, upsertDailyIndex, validatePreference
+} from './daily-memory.js';
+import { collectDailyExperiences, memoryIndexSummary } from './experience-memory.js';
+
 export class ChatManager {
   constructor(fileManager) {
     this.fm = fileManager;
@@ -135,8 +141,8 @@ export class ChatManager {
   }
 
   // 添加用户消息
-  addUserMessage(content) {
-    this.history.push({ role: 'user', content });
+  addUserMessage(content, systemGenerated = false) {
+    this.history.push({ role: 'user', content, ...(systemGenerated && { _systemGenerated: true }) });
     this.saveHistory();
   }
 
@@ -298,14 +304,15 @@ export class ChatManager {
   // 模拟次日（推进虚拟日期）
   // profileLearner 可选:传入则在保存摘要后刷新习惯档案
   // llmService 可选:传入则生成真摘要，不传则降级全文拼接
-  async advanceDay(profileLearner, llmService) {
+  async advanceDay(profileLearner, llm, onSummarySaved) {
     // 先保存当前日期的对话摘要
-    await this.saveDailySummary(llmService);
+    const summary = await this.saveDailySummary(llm);
+    if (summary) onSummarySaved?.(summary);
 
     // 保存完摘要后，刷新习惯档案（基于近 21 天对话摘要全量分析）
     if (profileLearner) {
       try {
-        const result = await profileLearner.refreshHabits(21);
+        const result = await profileLearner.refreshHabits(21, this.currentDate);
         this._lastLearnResult = result;
         console.log('[advanceDay] 习惯刷新:', result.summary);
       } catch (err) {
@@ -330,12 +337,12 @@ export class ChatManager {
   _truncateSummary(text, maxChars) {
     if (text.length <= maxChars) return text;
     const boundaryChars = '。！？\n';
-    for (let i = maxChars; i > maxChars - 50 && i > 0; i--) {
+    for (let i = maxChars - 2; i > maxChars - 50 && i > 0; i--) {
       if (boundaryChars.includes(text[i])) {
         return text.substring(0, i + 1) + '…';
       }
     }
-    return text.substring(0, maxChars) + '…';
+    return text.substring(0, maxChars - 1) + '…';
   }
 
   // 降级全文拼接方法 — 提取现有 saveDailySummary 的全文拼接逻辑，不截断任何消息
@@ -356,89 +363,87 @@ export class ChatManager {
     return summary;
   }
 
-  // 真摘要生成方法 — 调用 LLM 生成 300-500 字摘要，失败返回 null（由调用方降级）
-  async _generateTrueSummary(messages, date, llmService) {
-    if (!llmService || !llmService.llm || !llmService.llm.generateDailySummary) {
-      return null;
-    }
-
+  // 仅生成候选内容。模型超时后即使返回，也无法提交日报或偏好。
+  async prepareDailySummary(llm, messages, date, timeoutMs = 150000) {
+    if (!llm?.generateDailySummary) return null;
+    const preferences = await this.fm.readFile(PREFERENCES_PATH);
+    let timer;
     try {
-      const summaryText = await llmService.llm.generateDailySummary(messages, date);
-
-      // 判定有效性：空字符串、null、undefined 或占位符均视为失败
-      if (!summaryText || !summaryText.trim() ||
-          summaryText.includes('【摘要生成失败】') || summaryText.includes('【摘要为空】')) {
-        return null;
-      }
-
-      // 字数后处理：超过 500 字截断
-      let finalText = summaryText;
-      if (finalText.length > 500) {
-        finalText = this._truncateSummary(finalText, 500);
-      }
-
-      // 组装完整文件内容
-      return `---\ndate: ${date}\n---\n\n# ${date} 对话摘要\n\n${finalText}`;
-    } catch (e) {
-      console.error('[ChatManager] 真摘要生成异常:', e.message);
+      const result = await Promise.race([
+        llm.generateDailySummary(messages, date, preferences),
+        new Promise(resolve => { timer = setTimeout(() => resolve(null), timeoutMs); })
+      ]);
+      const summary = typeof result === 'string' ? result.trim()
+        : typeof result?.summary === 'string' ? result.summary.trim() : '';
+      if (!summary || /【摘要(?:生成失败|为空)】/.test(summary)) return null;
+      const topics = Array.isArray(result.topics)
+        ? [...new Set(result.topics.filter(topic => typeof topic === 'string')
+          .map(topic => topic.replace(/\s+/g, ' ').trim().slice(0, 24)).filter(Boolean))].slice(0, 5)
+        : [];
+      return {
+        summary: this._truncateSummary(summary, 500), topics,
+        preferences: Array.isArray(result.preferences) ? result.preferences : [],
+        experiences: Array.isArray(result.experiences) ? result.experiences : [],
+      };
+    } catch (error) {
+      console.warn('[ChatManager] 摘要生成失败:', error.message);
       return null;
+    } finally {
+      clearTimeout(timer);
     }
   }
 
-  // 保存对话摘要到 chat/YYYY-MM-DD.md
-  // llmService 可选:传入且 LLM 成功时生成 300-500 字真摘要，否则降级全文拼接
-  // history/date 可选:后台结算传入昨日快照（live 历史已切今天，不能读），默认读当前状态
-  // opts.skipIndex:晚间草稿预生成传 true——不追加 INDEX.md（跨天正式生成时才追加，避免重复行）
-  async saveDailySummary(llmService, history = this.history, date = this.currentDate, opts = {}) {
-    if (history.length === 0) return;
-
-    const chatPath = `chat/${date}.md`;
-    let content;
-    let mode;
-
-    // 优先尝试真摘要
-    const trueSummary = await this._generateTrueSummary(history, date, llmService);
-
-    if (trueSummary) {
-      content = trueSummary;
-      mode = 'true_summary';
-      console.log('[ChatManager] 摘要生成:', {
-        date,
-        mode,
-        inputMessageCount: history.length,
-        outputChars: trueSummary.length
-      });
-    } else {
-      // 降级：全文拼接
-      content = this._buildFullTextFallback(history, date);
-      mode = 'fallback';
-      console.log('[ChatManager] 摘要生成:', {
-        date,
-        mode,
-        reason: 'llm_unavailable_or_failed',
-        inputMessageCount: history.length,
-        outputChars: content.length
-      });
-    }
-
-    await this.fm.writeFile(chatPath, content);
-
-    // 更新 INDEX.md（晚间草稿预生成时跳过——跨天正式生成会覆盖摘要并追加索引）
-    if (!opts.skipIndex) {
-      await this.fm.appendFile('INDEX.md',
-        `- chat/${date}.md — ${history.length}条对话`
-      );
-    }
+  async saveDailySummary(llm, history = this.history, date = this.currentDate, opts = {}) {
+    const messages = dailyMessages(history);
+    if (messages.length === 0) return null;
+    const signature = await snapshotSignature(messages);
+    const chatPath = 'chat/' + date + '.md';
+    const isCommitted = content => content?.startsWith('---\ndate: ' + date + '\nsnapshot: ');
+    if (isCommitted(await this.fm.readFile(chatPath))) return { mode: 'reused' };
+    const draft = opts.draft;
+    const result = draft?.date === date && draft.signature === signature
+        && typeof draft.result?.summary === 'string' && Array.isArray(draft.result.topics)
+        && Array.isArray(draft.result.preferences)
+      ? draft.result
+      : await this.prepareDailySummary(llm, messages, date, opts.timeoutMs);
+    const changes = (result?.preferences || []).flatMap(change => {
+      const message = messages.find(item => item.messageIndex === change?.messageIndex && item.role === 'user');
+      const entry = message && validatePreference(change, { ...message, date });
+      return entry ? [entry] : [];
+    });
+    const experiences = collectDailyExperiences(messages, result?.experiences);
+    const metadata = '\nsnapshot: ' + signature + '\nexperiences: ' + JSON.stringify(experiences);
+    const content = result
+      ? '---\ndate: ' + date + metadata + '\ntopics: ' + result.topics.join('、') + '\n---\n\n# ' + date + ' 对话摘要\n\n' + result.summary + '\n'
+      : this._buildFullTextFallback(messages, date).replace('\n---', () => metadata + '\n---');
+    const legacyPath = 'archive/chat/' + date + '-upgrade.md';
+    const writes = await this.fm.updateFiles([chatPath, 'INDEX.md', PREFERENCES_PATH, legacyPath], current => {
+      if (isCommitted(current[chatPath])) return {};
+      const updates = {
+        [chatPath]: content,
+        'INDEX.md': upsertDailyIndex(current['INDEX.md'], chatPath, memoryIndexSummary(chatPath, content, dailyIndexSummary(content))),
+      };
+      if (current[chatPath] && !current[legacyPath]) updates[legacyPath] = current[chatPath];
+      const preferences = mergePreferences(current[PREFERENCES_PATH], changes);
+      if (preferences !== current[PREFERENCES_PATH]) updates[PREFERENCES_PATH] = preferences;
+      return updates;
+    });
+    return {
+      mode: writes[chatPath] ? (result ? 'summary' : 'fallback') : 'reused',
+      preferencesChanged: Object.hasOwn(writes, PREFERENCES_PATH),
+    };
   }
 
   // ===== 晚间草稿预生成决策（v3.12.0，纯函数可单测）=====
   // 判断当前是否应该静默预生成当日摘要草稿：
   //   22:00 后 + 当日有对话 + （无草稿或有新消息） + 20 分钟节流
   // marker: { date, historyLen, lastAttempt } | null —— 调用方须先过滤：marker.date !== 当前日期时传 null
-  static pregenerateDraftDecision({ marker = null, historyLen = 0, now = new Date(), minHour = 22, throttleMs = 20 * 60 * 1000 } = {}) {
+  static pregenerateDraftDecision({ marker = null, historyLen = 0, signature, now = new Date(), minHour = 22, throttleMs = 20 * 60 * 1000 } = {}) {
     if (now.getHours() < minHour) return { run: false, reason: 'not_evening' };
     if (historyLen <= 0) return { run: false, reason: 'no_conversation' };
-    if (marker && typeof marker.historyLen === 'number' && historyLen <= marker.historyLen) {
+    const sameSnapshot = signature ? marker?.signature === signature
+      : typeof marker?.historyLen === 'number' && historyLen <= marker.historyLen;
+    if (sameSnapshot && (marker.result || !signature)) {
       return { run: false, reason: 'no_new_messages' };
     }
     if (marker && marker.lastAttempt && (now - new Date(marker.lastAttempt)) < throttleMs) {

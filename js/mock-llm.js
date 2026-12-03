@@ -892,7 +892,12 @@ ${diff < 0 ? '体重下降中，继续保持！' : diff > 0 ? '体重略有上�
       summary = summary.substring(0, 497) + '…';
     }
 
-    return summary;
+    return {
+      summary,
+      topics: [...new Set([...otherEntries, ...preferenceEntries, ...dietEntries, ...exerciseEntries])]
+        .slice(0, 5).map(entry => entry.slice(0, 24)),
+      preferences: [],
+    };
   }
 
   // ===== 上下文压缩摘要生成 =====

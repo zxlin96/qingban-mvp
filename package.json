@@ -1,13 +1,13 @@
 {
   "name": "qingban-mvp",
-  "version": "3.31.0",
+  "version": "3.33.0",
   "type": "module",
   "private": true,
   "scripts": {
     "start": "node server.js",
     "sync": "node scripts/sync-web.mjs && node scripts/sync-android-version.mjs",
     "verify": "node scripts/sync-web.mjs --check && node scripts/sync-android-version.mjs --check",
-    "test": "node --test \"test/*.test.js\"",
+    "test": "node --test test",
     "prompt:eval": "node scripts/prompt-eval.mjs"
   },
   "dependencies": {

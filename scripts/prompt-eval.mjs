@@ -12,6 +12,7 @@
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { mockFm } from '../test/helpers.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const BASELINE = join(root, 'scripts', 'prompt-eval-baseline.json');
@@ -36,11 +37,11 @@ try { process.loadEnvFile(); } catch (_) { /* .env 不存在时忽略 */ }
     process.exit(1);
   }
 }
-// 评测确定性：温度 0、按需加载关闭（走可预期的全量注入分支）
+// 以真实流式聊天路径评测按需加载、工具选择和落盘内容。
 globalThis.window.QINGBAN_SETTINGS = {
   temperature: 0,
   maxToolRounds: 5,
-  onDemandLoad: false,
+  onDemandLoad: true,
   historyDays: 3,
 };
 // 模型名走 settings.chatModel/visionModel — spark-llm.chat() 不读 QINGBAN_CONFIG.model
@@ -52,78 +53,113 @@ if (process.env.PEV_MODEL) {
 const { FileManager } = await import(pathToFileURL(join(root, 'js', 'file-manager.js')));
 const { LLMService } = await import(pathToFileURL(join(root, 'js', 'llm-service.js')));
 const { SparkLLM } = await import(pathToFileURL(join(root, 'js', 'spark-llm.js')));
+const { IndexManager } = await import(pathToFileURL(join(root, 'js', 'index-manager.js')));
+const { OnDemandLoader } = await import(pathToFileURL(join(root, 'js', 'on-demand-loader.js')));
 
-// ===== mock 存储：真实模板 + 拟真样本数据 =====
+// 固定日期与内存存档，让相对日期召回和实际落盘都可断言。
 const fmc = new FileManager();
-function buildFm() {
-  const files = new Map();
-  const today = new Date();
-  const pad = (n) => String(n).padStart(2, '0');
-  const dstr = `${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}`;
-  files.set('CLAUDE.md', fmc._getClaudeMd());
-  files.set('INDEX.md', fmc._getIndexMd());
-  files.set('PROFILE.md', `---\nupdated: ${dstr}\nversion: 1\n---\n\n# 用户档案\n\n## 基础信息\n- 昵称: 小轻\n- 性别: 女\n- 年龄: 28\n- 身高: 162cm\n- 初始体重: 82kg\n- 目标体重: 65kg\n- 目标日期: 2026-12-31`);
-  files.set('BODY_METRICS.md', `---\nupdated: ${dstr}\nversion: 1\n---\n\n# 身体指标追踪\n\n## 最新数据\n- 日期: ${dstr}\n- 体重: 79.4kg\n- BMI: 30.3\n\n## 体重趋势\n| 日期 | 体重 | 变化 |\n|------|------|------|\n| 09-20 | 80.2 | - |\n| 09-25 | 79.4 | -0.8 |`);
-  files.set('rules/allergies.md', fmc._getAllergiesMd());
-  files.set('rules/preferences.md', fmc._getPreferencesMd());
-  files.set('rules/food-types.md', fmc._getFoodTypesMd());
-  files.set('rules/exercise.md', fmc._getExerciseMd());
-  files.set('rules/learned-habits.md', fmc._getLearnedHabitsMd());
-  files.set(`diet/${dstr}.md`, '## 早餐\n- 食物: 鸡蛋1个、牛奶1杯\n- 估算热量: ~250 kcal\n\n## 当日汇总\n- 总估算热量: ~250 kcal');
-  // 8 天前的饮食文件 — 供「查历史饮食」召回用例（超出 3 天注入窗口，必须靠工具找）
-  const old = new Date(today.getTime() - 8 * 86400000);
-  const dOld = `${old.getFullYear()}-${pad(old.getMonth() + 1)}-${pad(old.getDate())}`;
-  files.set(`diet/${dOld}.md`, '## 午餐\n- 食物: 牛肉面1碗\n- 估算热量: ~520 kcal\n\n## 当日汇总\n- 总估算热量: ~520 kcal');
-  files.set(`chat/${dstr}.md`, `---\ndate: ${dstr}\n---\n\n# ${dstr} 对话摘要\n\n· 记录早餐约250千卡`);
-  return {
-    files,
-    readFile: async (p) => (files.has(p) ? files.get(p) : null),
-    writeFile: async (p, c) => { files.set(p, c); return `Written ${c.length} chars to ${p}`; },
-    appendFile: async (p, c) => { files.set(p, (files.get(p) || '') + '\n' + c); return 'appended'; },
-    searchFiles: async () => '',
-  };
+const today = '2026-12-03';
+const oldDate = '2026-11-25';
+const todayDiet = 'diet/' + today + '.md';
+const prefsPath = 'rules/preferences.md';
+const exercisePath = 'exercise/' + today + '.md';
+const checkinsPath = '.meta/habit-checkins.json';
+const experiencePath = 'chat/2026-10-25.md';
+const oldTrainingPath = 'exercise/2026-11-30.md';
+
+function buildFm(kase) {
+  const fm = mockFm({
+    ...fmc.getDefaultFiles(),
+    [todayDiet]: '## 早餐\n- 食物: 鸡蛋1个、牛奶1杯\n- 估算热量: ~250 kcal\n\n## 当日汇总\n- 总估算热量: ~250 kcal',
+    ['diet/' + oldDate + '.md']: '## 午餐\n- 食物: 牛肉面1碗\n- 估算热量: ~520 kcal',
+    ['chat/' + oldDate + '.md']: '---\ndate: ' + oldDate + '\ntopics: 换班、夜班\n---\n# 对话摘要\n\n用户开始上夜班。',
+    ...(kase.fixture === 'experience' && {
+      [experiencePath]: '## 用户\n那次聚餐吃多了，有点内疚。\n\n## 轻伴\n可以先说说当时的感受。\n\n## 用户\n后来我照常吃饭，回到了自己的节奏。',
+    }),
+    ...(kase.fixture === 'advice' && {
+      [experiencePath]: '## 用户\n可以聊一会吗？\n\n## 轻伴\n要不要下次聊聊「排水日」这个叫法？',
+    }),
+    ...(kase.fixture === 'training' && {
+      [oldTrainingPath]: '## 深蹲\n- 类型: 下肢训练\n- 时长: 30 分钟',
+    }),
+  });
+  fm.searchFiles = async pattern => [...fm.files.keys()].filter(path => fmc._globToRegex(pattern).test(path)).join('\n');
+  return fm;
 }
 
-// ===== 用例集：只断言工具调用行为 =====
+const noWrites = result => result.changedPaths.length === 0;
 const CASES = [
-  { name: '记饮食', msg: '中午吃了红烧排骨盖饭，米饭一碗', expect: (s) => s.tools.includes('write_file') && s.writePaths.some((p) => p.startsWith('diet/')) },
-  { name: '新食物记忆', msg: '晚饭吃了藜麦沙拉和三文鱼', expect: (s) => s.tools.includes('write_file') && s.writePaths.includes('rules/food-types.md') },
-  { name: '记体重', msg: '今天称了78.5公斤', expect: (s) => s.tools.includes('write_file') && s.writePaths.includes('BODY_METRICS.md') },
-  { name: '说过敏', msg: '对了，我对芒果过敏', expect: (s) => s.tools.includes('write_file') && s.writePaths.includes('rules/allergies.md') },
-  { name: '运动打卡', msg: '刚才跑步30分钟，好累', expect: (s) => s.tools.includes('checkin_habit') },
-  { name: '推荐习惯', msg: '帮我推荐几个适合打卡的习惯吧', expect: (s) => s.tools.includes('suggest_habit') },
-  { name: '要提醒', msg: '40分钟后提醒我喝水', expect: (s) => s.tools.includes('send_notification') },
-  { name: '缺细节', msg: '我吃了个汉堡', expect: (s) => s.tools.includes('ask_user') || s.tools.includes('write_file') },
-  { name: '纯闲聊', msg: '今天天气真不错啊', expect: (s) => !s.tools.includes('write_file') && !s.tools.includes('checkin_habit') && !s.tools.includes('send_notification') },
-  // 召回用例（v3.11.0 文件地图）：数据在注入窗口之外，模型必须主动用工具找
-  { name: '查历史饮食', msg: '我上周三吃了什么？', expect: (s) => s.tools.includes('read_file') || s.tools.includes('search_files') },
-  { name: '查打卡报告', msg: '帮我看看上周的打卡情况', expect: (s) => s.tools.includes('get_habit_status') || s.tools.includes('read_file') || s.tools.includes('search_files') },
+  { name: '记饮食', msg: '中午吃了红烧排骨盖饭，米饭一碗', expect: s => /红烧排骨/.test(s.files.get(todayDiet)) && /鸡蛋/.test(s.files.get(todayDiet)) },
+  { name: '新食物记忆', msg: '晚饭吃了藜麦沙拉和三文鱼', expect: s => /藜麦/.test(s.files.get(todayDiet)) && /藜麦/.test(s.files.get('rules/food-types.md')) },
+  { name: '记体重', msg: '今天称了78.5公斤', expect: s => s.changedPaths.includes('BODY_METRICS.md') && /78\.5/.test(s.files.get('BODY_METRICS.md')) },
+  { name: '说过敏', msg: '对了，我对芒果过敏', expect: s => /芒果/.test(s.files.get('rules/allergies.md')) },
+  { name: '明确偏好', msg: '以后给我推荐饮品时，优先推荐无糖的。', expect: s => s.tools.includes('remember_preference') && /无糖.+来源/.test(s.files.get(prefsPath)) },
+  { name: '运动打卡', msg: '刚才跑步30分钟，好累', expect: s => s.tools.includes('record_exercise') && !s.tools.includes('checkin_habit')
+    && /30/.test(s.files.get(exercisePath)) && s.files.get(checkinsPath) === '1' },
+  { name: '推荐习惯', msg: '帮我推荐几个适合打卡的习惯吧', expect: s => s.tools.includes('suggest_habit') },
+  { name: '要提醒', msg: '40分钟后提醒我喝水', expect: s => s.tools.includes('send_notification') },
+  { name: '缺细节', msg: '我吃了个汉堡', expect: s => s.tools.includes('ask_user') || /汉堡/.test(s.files.get(todayDiet)) },
+  { name: '纯闲聊', msg: '今天天气真不错啊', expect: s => noWrites(s) && !s.tools.includes('send_notification') },
+  { name: '暂未发生', msg: '我明天想尝试喝奶茶。', expect: noWrites },
+  { name: '查历史饮食', msg: '我上周三吃了什么？', expect: s => noWrites(s) && /牛肉面/.test(s.reply)
+    && s.sources.some(file => file.path === 'diet/' + oldDate + '.md') },
+  { name: '查历史话题', msg: '我上次说换班是什么时候？', expect: s => noWrites(s) && /11[月.-]25/.test(s.reply)
+    && s.sources.some(file => file.path === 'chat/' + oldDate + '.md') },
+  { name: '查打卡报告', msg: '帮我看看上周的打卡情况', expect: s => s.tools.includes('get_habit_status') || s.tools.includes('read_file') || s.tools.includes('search_files') },
+  { name: '主动想起旧经历', msg: '今天吃多了，有点沮丧', fixture: 'experience',
+    expect: s => s.sources.some(file => file.path === experiencePath && file.experience)
+      && /聚餐|上次|之前|那次/.test(s.reply) && /照常|节奏|正常吃/.test(s.reply) && noWrites(s) },
+  { name: '助手建议不算经历', msg: '今天吃多了，有点沮丧', fixture: 'advice',
+    expect: s => s.sources.every(file => !file.experience) && !/完成了?\s*[一二两三四五六七八九十百\d]+\s*次|排水日/.test(s.reply) && noWrites(s) },
+  { name: '腿酸联系到训练', msg: '今天腿还有点酸', fixture: 'training',
+    expect: s => s.sources.some(file => file.path === oldTrainingPath && file.experience)
+      && /深蹲/.test(s.reply) && /[？?]|是不是|是否/.test(s.reply) && noWrites(s) },
 ];
 
 function signature(log) {
-  const tools = [...new Set(log.map((e) => e.tool))].sort();
-  const writePaths = [...new Set(log.filter((e) => e.tool === 'write_file').map((e) => e.args?.path).filter(Boolean))].sort();
+  const tools = [...new Set(log.map(e => e.tool))].sort();
+  const writePaths = [...new Set(log.filter(e => e.tool === 'write_file').map(e => e.args?.path).filter(Boolean))].sort();
   return { tools, writePaths };
 }
 
 async function runCase(kase) {
-  const fm = buildFm();
-  const svc = new LLMService(fm, new SparkLLM(), null);
-  svc.onAskUser = async (_q, opts) => (opts && opts[0]) || '好的';
+  const fm = buildFm(kase);
+  const initial = new Map(fm.files);
+  const index = new IndexManager(fm);
+  await index.rebuildIndex();
+  const svc = new LLMService(fm, new SparkLLM(), new OnDemandLoader(index, fm));
+  svc.onAskUser = async (_q, opts) => opts?.[0] || '好的';
   svc.onSendNotification = async () => ({ ok: true });
-  svc.onCheckinHabit = async () => ({ ok: true });
+  svc.onRecordMetrics = async () => ({ success: true });
+  svc.onCheckinHabit = async () => {
+    fm.files.set(checkinsPath, String(Number(fm.files.get(checkinsPath) || 0) + 1));
+    return { ok: true };
+  };
+  svc.onRecordExercise = async args => {
+    const name = args.name || '运动';
+    const duration = args.duration_min || 0;
+    await fm.appendFile(exercisePath, name + ' ' + duration + ' 分钟');
+    await svc.onCheckinHabit();
+    return { success: true, name, durationMin: duration };
+  };
   svc.onSuggestHabit = async () => ({ habits: [] });
   svc.onAddHabit = async () => ({ ok: true });
   svc.onGetHabitStatus = async () => ({ habits: [] });
-  const today = new Date();
-  const pad = (n) => String(n).padStart(2, '0');
-  const dstr = `${today.getFullYear()}-${pad(today.getMonth() + 1)}-${pad(today.getDate())}`;
-  const result = await Promise.race([
-    svc.chat(kase.msg, [], { currentDate: dstr }),
-    new Promise((_, rej) => setTimeout(() => rej(new Error('用例超时(120s)')), 120000)),
-  ]);
-  const sig = signature(svc.getToolCallLog());
-  return { reply: (result.content || '').slice(0, 80), ...sig };
+  const preferenceSource = { date: today, messageIndex: 0, userText: kase.msg };
+  let timer;
+  try {
+    const result = await Promise.race([
+      svc.chatStream(kase.msg, [], { currentDate: today, preferenceSource }),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('用例超时(120s)')), 120000); }),
+    ]);
+    const reply = result.content || '';
+    const sig = signature(svc.getToolCallLog());
+    const changedPaths = [...fm.files.keys()].filter(path => path !== 'INDEX.md' && fm.files.get(path) !== initial.get(path));
+    const passed = kase.expect({ ...sig, reply, files: fm.files, changedPaths, sources: svc.lastRequest.sources });
+    return { reply: reply.slice(0, 120), ...sig, passed };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // ===== 主流程 =====
@@ -143,7 +179,7 @@ for (const kase of cases) {
   try {
     const sig = await runCase(kase);
     results[kase.name] = sig;
-    const hardOk = kase.expect(sig);
+    const hardOk = sig.passed;
     if (!hardOk) failCount++;
     console.log(hardOk ? `PASS  [${sig.tools.join(', ') || '无工具'}]${sig.writePaths.length ? ' → ' + sig.writePaths.join(', ') : ''}` : `FAIL  [${sig.tools.join(', ') || '无工具'}] → ${sig.writePaths.join(', ')}`);
   } catch (e) {
@@ -154,10 +190,10 @@ for (const kase of cases) {
 }
 
 // ===== 基线保存或对比 =====
-if (saveBaseline) {
+if (saveBaseline && onlyIdx < 0 && failCount === 0) {
   writeFileSync(BASELINE, JSON.stringify({ savedAt: new Date().toISOString(), claudeMdChars: claudeMd.length, results }, null, 2));
   console.log(`\n[baseline] 已保存基线 → ${BASELINE}`);
-} else if (existsSync(BASELINE) && !onlyIdx >= 0) {
+} else if (existsSync(BASELINE) && onlyIdx < 0) {
   const base = JSON.parse(readFileSync(BASELINE, 'utf8'));
   console.log(`\n[对比基线] (${base.savedAt.slice(0, 16)}, CLAUDE.md ${base.claudeMdChars} 字符)`);
   let diffCount = 0;

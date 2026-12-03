@@ -1,6 +1,18 @@
 // llm-service.js
 // LLM 服务层 — 管理 LLM 通信、Function Calling 循环、工具执行
 
+import { budgetHistory, estimateTokens, fitText, historyBudget } from './context-budget.js';
+import { mergePreferences, PREFERENCES_PATH, validatePreference } from './daily-memory.js';
+import { moveDate } from './index-manager.js';
+
+const READ_ONLY_TOOLS = new Set([
+  'read_file', 'search_files', 'get_habit_status', 'suggest_habit', 'get_exercise_status',
+  'exercise_guide', 'pet_status', 'cultivation_status',
+]);
+const NEEDS_FULL_FILE = /^(?:diet\/|rules\/|BODY_METRICS\.md$|PROFILE\.md$)/;
+const TOOL_PAGE_BUDGET = 1200;
+const TOOL_HISTORY_BUDGET = 4000;
+
 export class LLMService {
   constructor(fileManager, mockLLM, onDemandLoader) {
     this.fm = fileManager;
@@ -35,6 +47,7 @@ export class LLMService {
     ];
     this._cachedPrefix = null;      // 缓存的固定前缀字符串
     this._prefixCacheValid = false;  // 缓存是否有效
+    this._prefixRevision = 0;
 
     // 第三层：客户端响应缓存（LRU + TTL）
     this._responseCache = new Map();
@@ -84,7 +97,10 @@ ${exercise || '（暂无记录）'}`;
       return this._cachedPrefix;
     }
     console.log('[LLMService] 固定前缀缓存未命中，从 IndexedDB 读取');
-    this._cachedPrefix = await this._buildFixedPrefix();
+    const revision = this._prefixRevision;
+    const prefix = await this._buildFixedPrefix();
+    if (revision !== this._prefixRevision) return this._getFixedPrefix();
+    this._cachedPrefix = prefix;
     this._prefixCacheValid = true;
     return this._cachedPrefix;
   }
@@ -95,6 +111,8 @@ ${exercise || '（暂无记录）'}`;
       console.log(`[LLMService] 固定文件 ${filePath} 被修改，失效前缀缓存`);
       this._cachedPrefix = null;
       this._prefixCacheValid = false;
+      this._prefixRevision++;
+      this._responseCache.clear();
     }
   }
 
@@ -137,23 +155,19 @@ ${exercise || '（暂无记录）'}`;
 
   // 读取近 N 天的日期文件（diet/ 或 chat/）
   async _readRecentFiles(prefix, days, baseDate) {
-    const pad = (n) => String(n).padStart(2, '0');
-    const base = baseDate ? new Date(baseDate) : new Date();
     const results = [];
     const truncate = window.QINGBAN_SETTINGS?.fileTruncate || 800;
 
     for (let i = 0; i < days; i++) {
-      const d = new Date(base);
-      d.setDate(d.getDate() - i);
-      const dateStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-      const path = `${prefix}${dateStr}.md`;
+      const dateStr = moveDate(baseDate, -i);
+      const path = prefix + dateStr + '.md';
       const content = await this.fm.readFile(path);
       if (content) {
         // 每个文件最多保留 truncate 字，避免 token 爆炸
         const trimmed = content.length > truncate
           ? content.substring(0, truncate) + '\n...(内容过长已截断)'
           : content;
-        results.push({ date: dateStr, content: trimmed });
+        results.push({ path, date: dateStr, content: trimmed });
       }
     }
     return results;
@@ -206,47 +220,19 @@ ${exercise || '（暂无记录）'}`;
     // 模拟日期
     const simDate = context?.currentDate || dateStr;
 
-    // 读取近 N 天的饮食记录和对话摘要 — 按需加载或全量注入
     const histDays = window.QINGBAN_SETTINGS?.historyDays ?? 7;
-    let dietSection = '';
-    let chatSection = '';
-
+    let history;
     if (window.QINGBAN_SETTINGS?.onDemandLoad !== false && this.onDemandLoader) {
-      // 按需加载分支
-      const result = await this.onDemandLoader.loadForChat(context?.userText || '', simDate);
-      if (result.strategy === 'no_match') {
-        // 未命中历史查询：只注入索引摘要行
-        dietSection = result.indexSummaryLines
-          .filter(l => l.startsWith('- diet/'))
-          .join('\n') || '（近 7 天无饮食记录）';
-        chatSection = result.indexSummaryLines
-          .filter(l => l.startsWith('- chat/'))
-          .join('\n') || '（近 7 天无对话摘要）';
-        if (result.indexSummaryLines.length > 0) {
-          chatSection += '\n（如需历史详情，可使用 read_file 工具按需读取）';
-        }
-      } else {
-        // 命中意图或无索引：按返回文件分流
-        const dietFiles = result.files.filter(f => f.path.startsWith('diet/'));
-        const chatFiles = result.files.filter(f => f.path.startsWith('chat/'));
-        dietSection = dietFiles.length > 0
-          ? dietFiles.map(d => `### ${d.date}\n${d.content}`).join('\n\n')
-          : '（无饮食记录）';
-        chatSection = chatFiles.length > 0
-          ? chatFiles.map(d => `### ${d.date}\n${d.content}`).join('\n\n')
-          : '（无对话摘要）';
-      }
+      history = await this.onDemandLoader.loadForChat(context?.userText || '', simDate);
     } else {
-      // 回退分支：原全量注入
-      const recentDiet = await this._readRecentFiles('diet/', histDays, simDate);
-      const recentChat = await this._readRecentFiles('chat/', histDays, simDate);
-      dietSection = recentDiet.length > 0
-        ? recentDiet.map(d => `### ${d.date}\n${d.content}`).join('\n\n')
-        : '（近 7 天无饮食记录）';
-      chatSection = recentChat.length > 0
-        ? recentChat.map(d => `### ${d.date}\n${d.content}`).join('\n\n')
-        : '（近 7 天无对话摘要）';
+      const recent = await Promise.all(['diet/', 'chat/'].map(prefix => this._readRecentFiles(prefix, histDays, simDate)));
+      history = {
+        ...budgetHistory(recent.flat().sort((a, b) => b.date.localeCompare(a.date)), [], historyBudget()),
+        strategy: 'recent_files',
+      };
     }
+    if (context) context.historySelection = history;
+    const historicalText = history.text || '（未附相关历史。可按日期使用工具查阅。）';
 
     // 读取今日打卡状态
     let habitSection = '（暂无打卡习惯，可使用 suggest_habit 工具推荐）';
@@ -265,8 +251,9 @@ ${exercise || '（暂无记录）'}`;
     }
 
     // 读取宠物状态（v3.23.0）— 一行摘要注入动态段尾部，变化不影响 KV 缓存前缀
+    const domains = context?.toolDomains || {};
     let petSection = '（用户还没有宠物，可在宠物面板领养）';
-    if (this.onGetPetStatus) {
+    if (domains.pet && this.onGetPetStatus) {
       try {
         const pet = await this.onGetPetStatus();
         if (pet && pet.summary) {
@@ -282,7 +269,7 @@ ${exercise || '（暂无记录）'}`;
 
     // 读取修仙状态（v3.27.0）— 一行摘要注入动态段尾部；v3.28.0 追加本世生平片段（AI 可引用剧情与前世因果）；v3.30.0 追加近日修行纪事
     let cultSection = '（用户还未踏上仙途，可在修仙面板开启）';
-    if (this.onGetCultivationStatus) {
+    if (domains.cultivation && this.onGetCultivationStatus) {
       try {
         const cult = await this.onGetCultivationStatus();
         if (cult && cult.summary) {
@@ -299,7 +286,14 @@ ${exercise || '（暂无记录）'}`;
       }
     }
 
-    // ===== 组装最终提示词：固定前缀 → 用户档案/身体指标(动态) → 对话摘要 → 动态时间 → 饮食记录 → 打卡状态 → 宠物状态 =====
+    const gameSections = [];
+    if (domains.pet) {
+      const personality = await this.fm.readFile('rules/pet-personality.md');
+      gameSections.push('# 宠物状态（记录、打卡等由系统发奖励）\n' + fitText(petSection, 600)
+        + (personality ? '\n## 宠物性格\n' + fitText(personality, 450) : ''));
+    }
+    if (domains.cultivation) gameSections.push('# 修行状态（修为由系统发放）\n' + fitText(cultSection, 750));
+
     // 固定前缀在最前面且为纯静态（CLAUDE.md + rules/），服务端 KV Cache 可以长期复用这部分
     // 动态内容放在后面，变化不会影响前缀的缓存
     return `${fixedPrefix}
@@ -313,46 +307,35 @@ ${profile || '（暂无记录）'}
 ${metrics || '（暂无记录）'}
 
 ---
-# 近 7 天对话摘要（动态注入）
-${chatSection}
+# 相关历史与来源
+${historicalText}
 
 ---
 # 当前时间（严格以此为准，不要自行推算日期/星期/周末）
 - 真实时间: ${timeStr}
 - 今天: ${dateStr} 星期${weekDay}${isWeekend ? '（周末）' : '（工作日）'}｜昨天: ${yesterdayStr} 星期${yesterdayWeek}｜明天: ${tomorrowStr} 星期${tomorrowWeek}${isTomorrowWeekend ? '（周末）' : '（工作日）'}
 - 当前时段: ${period} — ${periodHint}
-- 模拟日期（用于 diet/、chat/ 等文件命名）: ${simDate}
-- 用户提到"今天/昨天/明天/周末"时，严格按上面的信息回答
-
----
-# 近 7 天饮食记录（动态注入）
-${dietSection}
+- 记账日（用于记录和查询相对日期）: ${simDate}｜记账的昨天: ${moveDate(simDate, -1)}
+- 讨论钟表、提醒和日历时用真实日期；查体重、饮食、运动等记录时用记账日
 
 ---
 # 今日打卡状态（动态注入）
-${habitSection}
-
----
-# 宠物状态（动态注入，系统已对打卡/记录/运动/称重自动发放宠物奖励）
-${petSection}
-
----
-# 修行状态（动态注入，用户是修真者：打卡=吐纳、运动=打坐、三餐=灵膳、称重=内视，系统已自动发放修为）
-${cultSection}`;
+${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\n') : ''}`;
   }
 
   // 定义可用工具
-  getToolDefinitions() {
-    return [
+  getToolDefinitions(domains) {
+    const tools = [
       {
         type: 'function',
         function: {
           name: 'read_file',
-          description: '读取本地 MD 文件内容',
+          description: '读取本地文件。查询长文件时用结果里的 next_offset 继续读；对将要整份写回的记录不传 offset 以获取完整原文。',
           parameters: {
             type: 'object',
             properties: {
-              path: { type: 'string', description: '文件路径，如 diet/2026-07-05.md' }
+              path: { type: 'string', description: '文件路径，如 diet/2026-07-05.md' },
+              offset: { type: 'integer', minimum: 0, description: '续页起点，取自上一次返回的 next_offset' },
             },
             required: ['path']
           }
@@ -362,7 +345,7 @@ ${cultSection}`;
         type: 'function',
         function: {
           name: 'write_file',
-          description: '写入或更新本地 MD 文件',
+          description: '写入或更新本地 MD 文件。明确饮食偏好用 remember_preference。',
           parameters: {
             type: 'object',
             properties: {
@@ -376,12 +359,30 @@ ${cultSection}`;
       {
         type: 'function',
         function: {
+          name: 'remember_preference',
+          description: '保存或撤回用户本轮明确表达的长期饮食偏好。主题沿用已有名称，quote 引用本轮用户原话。',
+          parameters: {
+            type: 'object',
+            properties: {
+              subject: { type: 'string', description: '主题，例如 饮品甜度、香菜' },
+              action: { type: 'string', enum: ['set', 'clear'] },
+              value: { type: 'string', description: '直接从 quote 截取偏好内容，保留否定词；撤回时省略' },
+              quote: { type: 'string', description: '明确表达长期偏好或撤回的逐字原话' },
+            },
+            required: ['subject', 'action', 'quote'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
           name: 'search_files',
           description: '按文件名模式搜索文件',
           parameters: {
             type: 'object',
             properties: {
-              pattern: { type: 'string', description: '文件名模式，如 diet/2026-07-*' }
+              pattern: { type: 'string', description: '文件名模式，如 diet/2026-07-*' },
+              offset: { type: 'integer', minimum: 0, description: '使用上次返回的 next_offset 续页' },
             },
             required: ['pattern']
           }
@@ -443,7 +444,7 @@ ${cultSection}`;
         type: 'function',
         function: {
           name: 'checkin_habit',
-          description: '为用户完成习惯打卡。支持按习惯名称打卡，可记录数量。同一天可多次打卡，数量会累加。用户提到喝水、运动等习惯行为时调用。',
+          description: '为已完成的非运动习惯打卡，可按名称累加数量。已完成的运动只用 record_exercise，系统会联动同名打卡。',
           parameters: {
             type: 'object',
             properties: {
@@ -688,14 +689,24 @@ ${cultSection}`;
         }
       }
     ];
+    const selected = domains ? tools.filter(({ function: { name } }) =>
+      (!name.startsWith('pet_') || domains.pet) && (!name.startsWith('cultivation_') || domains.cultivation)) : tools;
+    for (const { function: definition } of selected) {
+      if (!READ_ONLY_TOOLS.has(definition.name) || definition.parameters.properties.offset) continue;
+      definition.parameters.properties.offset = { type: 'integer', minimum: 0, description: '返回 next_offset 时可续页' };
+    }
+    return selected;
   }
 
   // 执行单个工具调用
-  async executeTool(toolCall) {
+  async executeTool(toolCall, context) {
     const name = toolCall.function.name;
     let args;
     try {
       args = JSON.parse(toolCall.function.arguments);
+      if (!args || typeof args !== 'object' || Array.isArray(args)) {
+        throw new TypeError('工具参数必须是 JSON 对象');
+      }
     } catch (parseErr) {
       // 工具调用参数 JSON 解析失败（可能因 max_tokens 截断）
       console.error('[LLMService] 工具参数 JSON 解析失败:', parseErr.message);
@@ -730,6 +741,10 @@ ${cultSection}`;
           break;
 
         case 'write_file':
+          if (args.path === PREFERENCES_PATH) {
+            result = 'Error: 饮食偏好请调用 remember_preference';
+            break;
+          }
           result = await this.fm.writeFile(args.path, args.content);
           displayName = `write_file("${args.path}", ${args.content.length} chars)`;
           // KV Cache 优化：如果修改的是固定文件，失效前缀缓存
@@ -742,11 +757,30 @@ ${cultSection}`;
           break;
 
         case 'append_file':
+          if (args.path === PREFERENCES_PATH) {
+            result = 'Error: 饮食偏好请调用 remember_preference';
+            break;
+          }
           result = await this.fm.appendFile(args.path, args.content);
           displayName = `append_file("${args.path}", ${args.content.length} chars)`;
           // KV Cache 优化：如果修改的是固定文件，失效前缀缓存
           this._invalidatePrefixCache(args.path);
           break;
+
+        case 'remember_preference': {
+          const change = validatePreference(args, context?.preferenceSource);
+          if (!change) {
+            result = JSON.stringify({ success: false, message: '需要本轮用户明确表达的长期偏好原话' });
+            break;
+          }
+          const writes = await this.fm.updateFiles([PREFERENCES_PATH], current => {
+            const updated = mergePreferences(current[PREFERENCES_PATH], [change]);
+            return updated !== current[PREFERENCES_PATH] ? { [PREFERENCES_PATH]: updated } : {};
+          });
+          if (writes[PREFERENCES_PATH]) this._invalidatePrefixCache(PREFERENCES_PATH);
+          result = JSON.stringify({ success: true, changed: Boolean(writes[PREFERENCES_PATH]), subject: change.subject });
+          break;
+        }
 
         case 'ask_user':
           // 通过回调向用户提问，等待用户选择或输入
@@ -836,8 +870,15 @@ ${cultSection}`;
 
         case 'get_exercise_status':
           if (this.onGetExerciseStatus) {
-            const exerciseStatusResult = await this.onGetExerciseStatus(args.date || null);
+            const exerciseStatusResult = await this.onGetExerciseStatus(args.date || context?.currentDate || null);
             result = JSON.stringify(exerciseStatusResult);
+            if (estimateTokens(result) > TOOL_PAGE_BUDGET && exerciseStatusResult.today?.records) {
+              const { records, ...today } = exerciseStatusResult.today;
+              result = JSON.stringify({
+                ...exerciseStatusResult,
+                today: { ...today, records: records.slice(0, 4), detailPath: 'exercise/' + exerciseStatusResult.date + '.md' },
+              });
+            }
           } else {
             result = 'get_exercise_status 回调未注册';
           }
@@ -897,7 +938,16 @@ ${cultSection}`;
         case 'cultivation_status':
           if (this.onGetCultivationStatus) {
             const cultStatusResult = await this.onGetCultivationStatus();
-            result = cultStatusResult ? JSON.stringify(cultStatusResult) : '用户还未踏上仙途（可在修仙面板开启）';
+            if (cultStatusResult) {
+              const { lifeDoc, yesterdayLog, ...status } = cultStatusResult;
+              result = JSON.stringify({
+                ...status,
+                ...(lifeDoc && { lifeDoc: { path: lifeDoc.path, excerpt: fitText(lifeDoc.text, 330) } }),
+                ...(yesterdayLog && { yesterdayLog: fitText(yesterdayLog, 180) }),
+              });
+            } else {
+              result = '用户还未踏上仙途（可在修仙面板开启）';
+            }
           } else {
             result = '修仙状态回调未注册';
           }
@@ -930,8 +980,15 @@ ${cultSection}`;
       result = `Error: ${err.message}`;
     }
 
+    if (typeof result !== 'string') result = JSON.stringify(result) || '';
+    const requiresFullFile = name === 'read_file' && NEEDS_FULL_FILE.test(args.path) && !Number.isInteger(args.offset);
+    if (READ_ONLY_TOOLS.has(name) && !requiresFullFile && !result.startsWith('Error:')) {
+      result = this._pageToolText(result, args.offset);
+    }
+
     // 记录工具调用日志
     const logEntry = {
+      id: toolCall.id,
       tool: name,
       displayName,
       args,
@@ -947,6 +1004,97 @@ ${cultSection}`;
       name: name,
       content: result
     };
+  }
+
+  _pageToolText(text, offset) {
+    const start = Number.isInteger(offset) ? Math.max(0, offset) : 0;
+    const remaining = text.slice(start);
+    if (estimateTokens(remaining) <= TOOL_PAGE_BUDGET) return remaining;
+    const page = fitText(remaining, TOOL_PAGE_BUDGET - 55);
+    return page + '\n[还有内容，使用 next_offset=' + (start + page.length) + ' 继续读取]';
+  }
+
+  _toolBudgetMessages(messages) {
+    let used = 0;
+    const result = [...messages];
+    for (let i = result.length - 1; i >= 0; i--) {
+      const message = result[i];
+      if (message.role !== 'tool' || !READ_ONLY_TOOLS.has(message.name)) continue;
+      const call = this.toolCallLog.find(entry => entry.id === message.tool_call_id);
+      if (message.name === 'read_file' && NEEDS_FULL_FILE.test(call?.args?.path)
+          && !Number.isInteger(call?.args?.offset)) continue;
+      const cost = estimateTokens(message.content);
+      if (used + cost <= TOOL_HISTORY_BUDGET) {
+        used += cost;
+        continue;
+      }
+      const path = call?.args?.path;
+      result[i] = {
+        ...message,
+        content: '（较早的工具结果已省略' + (path ? '，可重新读取 ' + path : '，需要时可重新查询') + '。）',
+      };
+    }
+    return result;
+  }
+
+  async _prepareChat(userMessage, history, context) {
+    const userText = typeof userMessage === 'string' ? userMessage
+      : (Array.isArray(userMessage) ? userMessage.filter(part => part.type === 'text').map(part => part.text).join(' ') : '');
+    const recentText = history.slice(-4).filter(message => typeof message.content === 'string').map(message => message.content).join('\n');
+    const topic = userText + '\n' + recentText;
+    let petName;
+    try { petName = await this.onGetPetName?.(); } catch (_) {}
+    const toolDomains = {
+      pet: /宠物|灵宠|喂(?:它|食|点)|给它洗|猫猫|狗狗|轻币|宠粮|明信片|旅行行李|摸摸头|球球/.test(topic)
+        || Boolean(petName && topic.includes(petName)),
+      cultivation: /修仙|修行|修为|境界|灵根|灵石|道心|心魔|灵宠|洞府|渡劫|道友|丹药|转世/.test(topic),
+    };
+    const requestContext = { ...context, userText, toolDomains };
+    const system = await this.buildSystemPrompt(requestContext);
+    const tools = this.getToolDefinitions(toolDomains);
+    const messages = this._stripHistoryImages([
+      { role: 'system', content: system },
+      ...history,
+      { role: 'user', content: userMessage },
+    ]);
+    const historySelection = requestContext.historySelection || {};
+    this.lastRequest = {
+      strategy: historySelection.strategy,
+      sources: historySelection.sources || [],
+      recalledTokens: historySelection.estimatedTokens ?? 0,
+      historyBudget: historySelection.budget ?? historyBudget(),
+      omittedCount: historySelection.omittedCount ?? 0,
+      systemTokens: estimateTokens(system),
+      systemPrompt: system,
+      conversation: messages.slice(1).map(({ role, content }) => ({
+        role,
+        text: Array.isArray(content)
+          ? content.map(part => part.type === 'text' ? part.text : '[图片]').join('\n') : content,
+      })),
+      tools: tools.map(tool => tool.function.name),
+      toolSchemaChars: JSON.stringify(tools).length,
+      rounds: [],
+    };
+    return { requestContext, messages, tools };
+  }
+
+  _trackRound(messages, tools) {
+    let images = 0;
+    const textMessages = messages.map(message => ({
+      ...message,
+      content: Array.isArray(message.content) ? message.content.map(part => {
+        if (part.type === 'text') return part;
+        images++;
+        return { type: 'image' };
+      }) : message.content,
+    }));
+    const round = {
+      estimatedTokens: estimateTokens(JSON.stringify({ messages: textMessages, tools })),
+      images,
+      inputTokens: null,
+    };
+    this.lastRequest.rounds.push(round);
+    return round;
   }
 
   // 优化：剥离历史消息中的图片，仅保留最近一条用户消息的图片
@@ -984,7 +1132,7 @@ ${cultSection}`;
     ) || (typeof userMessage !== 'string');
 
     if (!hasImages) {
-      const cacheKey = this._computeResponseCacheKey(userMessage, conversationHistory);
+      const cacheKey = (context?.currentDate || '') + '|' + this._computeResponseCacheKey(userMessage, conversationHistory);
       const cached = this._getResponseFromCache(cacheKey);
       if (cached) {
         return cached;
@@ -995,24 +1143,14 @@ ${cultSection}`;
       this._pendingCacheKey = null;
     }
 
-    context = context || {};
-    context.userText = typeof userMessage === 'string' ? userMessage
-      : (Array.isArray(userMessage) ? userMessage.filter(p => p.type === 'text').map(p => p.text).join(' ') : '');
-    const systemPrompt = await this.buildSystemPrompt(context);
-
-    let messages = [
-      { role: 'system', content: systemPrompt },
-      ...conversationHistory,
-      { role: 'user', content: userMessage }
-    ];
-    // 优化：历史轮次的图片只做视觉编码一次，后续请求省略，避免每轮重复编码历史图片
-    messages = this._stripHistoryImages(messages);
-
-    const tools = this.getToolDefinitions();
+    const { requestContext, messages, tools } = await this._prepareChat(userMessage, conversationHistory, context);
     let finalContent = '';
 
     for (let round = 0; round < this.maxToolRounds; round++) {
-      const response = await this.llm.chat(messages, tools, context);
+      const requestMessages = this._toolBudgetMessages(messages);
+      const trace = this._trackRound(requestMessages, tools);
+      const response = await this.llm.chat(requestMessages, tools, requestContext);
+      trace.inputTokens = response.usage?.prompt_tokens || null;
       finalContent += response.content || '';
 
       // 累加 token 用量
@@ -1055,7 +1193,7 @@ ${cultSection}`;
 
       // 执行每个工具调用
       for (const toolCall of response.tool_calls) {
-        const toolResult = await this.executeTool(toolCall);
+        const toolResult = await this.executeTool(toolCall, requestContext);
         messages.push(toolResult);
       }
     }
@@ -1089,28 +1227,17 @@ ${cultSection}`;
     // 流式模式不使用响应缓存
     this._pendingCacheKey = null;
 
-    context = context || {};
-    context.userText = typeof userMessage === 'string' ? userMessage
-      : (Array.isArray(userMessage) ? userMessage.filter(p => p.type === 'text').map(p => p.text).join(' ') : '');
-    const systemPrompt = await this.buildSystemPrompt(context);
-
-    let messages = [
-      { role: 'system', content: systemPrompt },
-      ...conversationHistory,
-      { role: 'user', content: userMessage }
-    ];
-    // 优化：历史轮次的图片只做视觉编码一次，后续请求省略，避免每轮重复编码历史图片
-    messages = this._stripHistoryImages(messages);
-
-    const tools = this.getToolDefinitions();
+    const { requestContext, messages, tools } = await this._prepareChat(userMessage, conversationHistory, context);
     let finalContent = '';
     let finalThinking = '';
 
     for (let round = 0; round < this.maxToolRounds; round++) {
       // 调用流式接口（带 try-catch 防止网络错误直接中断）
+      const requestMessages = this._toolBudgetMessages(messages);
+      const trace = this._trackRound(requestMessages, tools);
       let response;
       try {
-        response = await this.llm.chatStream(messages, tools, context, (chunk) => {
+        response = await this.llm.chatStream(requestMessages, tools, requestContext, (chunk) => {
           finalContent += chunk;
           if (onTextChunk) onTextChunk(chunk, finalContent);
         }, (thinkingChunk) => {
@@ -1131,6 +1258,7 @@ ${cultSection}`;
       }
 
       // 累加 token 用量
+      trace.inputTokens = response.usage?.prompt_tokens || null;
       if (response.usage) {
         this._lastUsage.prompt_tokens += response.usage.prompt_tokens || 0;
         this._lastUsage.completion_tokens += response.usage.completion_tokens || 0;
@@ -1194,7 +1322,7 @@ ${cultSection}`;
       // 执行每个工具调用
       for (const toolCall of response.tool_calls) {
         if (onToolStart) onToolStart(toolCall.function.name);
-        const toolResult = await this.executeTool(toolCall);
+        const toolResult = await this.executeTool(toolCall, requestContext);
         messages.push(toolResult);
       }
 

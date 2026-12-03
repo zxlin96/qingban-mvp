@@ -2,6 +2,7 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { ChatManager } from '../js/chat-manager.js';
+import { dailyMessages, snapshotSignature } from '../js/daily-memory.js';
 import { mockFm } from './helpers.mjs';
 
 function newCM(initialFiles = {}) {
@@ -102,12 +103,12 @@ describe('每日摘要 saveDailySummary', () => {
     await cm.saveDailySummary(undefined);
 
     const content = fm.files.get('chat/2026-09-18.md');
-    assert.ok(content.startsWith('---\ndate: 2026-09-18\n---'));
+    assert.match(content, /^---\ndate: 2026-09-18\nsnapshot:/);
     assert.ok(content.includes('# 2026-09-18 对话摘要'));
     assert.ok(content.includes('## 用户\n午餐吃了牛肉面'));
     assert.ok(content.includes('## 轻伴\n牛肉面约450千卡'));
     const index = fm.files.get('INDEX.md');
-    assert.ok(index.includes('- chat/2026-09-18.md — 2条对话'));
+    assert.ok(index.includes('- chat/2026-09-18.md — 午餐吃了牛肉面'));
   });
 
   test('LLM 可用时生成真摘要；占位符输出视为失败并降级', async () => {
@@ -115,13 +116,13 @@ describe('每日摘要 saveDailySummary', () => {
     cm.currentDate = '2026-09-18';
     cm.addUserMessage('体重80公斤');
 
-    const goodLLM = { llm: { generateDailySummary: async () => '· 体重记录：80公斤\n· 饮食：暂无' } };
+    const goodLLM = { generateDailySummary: async () => ({ summary: '· 体重记录：80公斤', topics: ['体重'] }) };
     await cm.saveDailySummary(goodLLM);
-    assert.ok(fm.files.get('chat/2026-09-18.md').includes('80公斤'));
+    assert.match(fm.files.get('chat/2026-09-18.md'), /topics: 体重[\s\S]+· 体重记录：80公斤/);
 
-    const badLLM = { llm: { generateDailySummary: async () => '【摘要生成失败】' } };
-    await cm.saveDailySummary(badLLM);
-    const content = fm.files.get('chat/2026-09-18.md');
+    const badLLM = { generateDailySummary: async () => '【摘要生成失败】' };
+    await cm.saveDailySummary(badLLM, cm.history, '2026-09-19');
+    const content = fm.files.get('chat/2026-09-19.md');
     assert.ok(content.includes('## 用户\n体重80公斤'), '应降级为全文拼接');
   });
 
@@ -269,7 +270,7 @@ describe('saveDailySummary 快照参数（跨天后台结算 v3.10.0）', () => 
     const content = fm.files.get('chat/2026-09-25.md');
     assert.ok(content.includes('昨天吃了火锅'));
     assert.ok(!content.includes('今天的新消息'), '不得混入今天的内容');
-    assert.ok(fm.files.get('INDEX.md').includes('- chat/2026-09-25.md — 2条对话'));
+    assert.ok(fm.files.get('INDEX.md').includes('- chat/2026-09-25.md — 昨天吃了火锅'));
     assert.ok(!fm.files.has('chat/2026-09-26.md'), 'live 状态不产生文件');
   });
 
@@ -303,13 +304,73 @@ describe('晚间草稿预生成决策（v3.12.0）', () => {
   });
 });
 
-describe('saveDailySummary skipIndex（晚间草稿不追加 INDEX）', () => {
-  test('skipIndex: true 时不写 INDEX.md', async () => {
+describe('每日整理提交与重试', () => {
+  test('晚间草稿仅对相同的文字和识别结果复用，日结重复提交不重复写索引', async () => {
     const { fm, cm } = newCM();
-    cm.currentDate = '2026-09-26';
-    cm.addUserMessage('晚餐吃了沙拉');
-    await cm.saveDailySummary(undefined, cm.history, '2026-09-26', { skipIndex: true });
-    assert.ok(fm.files.get('chat/2026-09-26.md'));
-    assert.ok(!fm.files.has('INDEX.md'), '草稿模式不得追加索引');
+    const date = '2026-09-26';
+    let calls = 0;
+    const llm = { generateDailySummary: async messages => {
+      calls++;
+      assert.match(messages[0].content, /\[图片识别\] 沙拉/);
+      return { summary: '晚餐沙拉', topics: ['沙拉'] };
+    }};
+    const history = [{ role: 'user', content: '晚餐', _recognition: '沙拉', _displayPhotos: ['example'] }];
+    const messages = dailyMessages(history);
+    const result = await cm.prepareDailySummary(llm, messages, date);
+    assert.equal(fm.files.size, 0);
+    const draft = { date, signature: await snapshotSignature(messages), result };
+    await cm.saveDailySummary(llm, history, date, { draft });
+    assert.equal((await cm.saveDailySummary(llm, history, date, { draft })).mode, 'reused');
+    assert.equal(calls, 1);
+    assert.equal(fm.files.get('INDEX.md').match(/chat\/2026-09-26\.md/g).length, 1);
+
+    const stale = { ...draft, date: '2026-09-27' };
+    await cm.saveDailySummary(llm, [{ ...history[0], _recognition: '沙拉和米饭' }], stale.date, { draft: stale });
+    assert.equal(calls, 2);
+  });
+
+  test('超时提交全文，稍后返回的候选偏好不写入', async () => {
+    const { fm, cm } = newCM();
+    const history = [{ role: 'user', content: '以后优先无糖饮品' }];
+    let finish;
+    const llm = { generateDailySummary: () => new Promise(resolve => { finish = resolve; }) };
+    const result = await cm.saveDailySummary(llm, history, '2026-09-25', { timeoutMs: 5 });
+    assert.equal(result.mode, 'fallback');
+    finish({ summary: '晚到的日报', topics: ['无糖'], preferences: [
+      { subject: '饮品甜度', action: 'set', value: '无糖', quote: history[0].content, messageIndex: 0 },
+    ] });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(fm.files.get('chat/2026-09-25.md'), /## 用户\n以后优先无糖饮品/);
+    assert.equal(fm.files.has('rules/preferences.md'), false);
+  });
+
+  test('排除一次性行为、助手和推测，旧结算保留新更正与旧档', async () => {
+    const { fm, cm } = newCM({
+      'chat/2026-09-24.md': '历史记录原文',
+      'chat/2026-09-25.md': '升级前的晚间稿全文',
+      'rules/preferences.md': '# 饮食偏好\n\n旧档正文\n\n## 用户确认的长期偏好\n- 饮品甜度：微糖（来源 2026-09-26 #0）\n',
+    });
+    const history = [
+      { role: 'user', content: '以后优先无糖饮品' },
+      { role: 'user', content: '今天喝了奶茶' },
+      { role: 'assistant', content: '你或许喜欢柠檬' },
+      { role: 'user', content: '我喜欢香草味' },
+      { role: 'user', content: '也许我更喜欢抹茶' },
+    ];
+    const llm = { generateDailySummary: async () => ({
+      summary: '讨论了饮品口味',
+      topics: ['饮品甜度'],
+      preferences: ['饮品甜度', '奶茶', '柠檬', '香草', '抹茶'].map((subject, messageIndex) => ({
+        subject, action: 'set', value: messageIndex === 0 ? '无糖' : subject, messageIndex, quote: history[messageIndex].content,
+      })),
+    }) };
+    await cm.saveDailySummary(llm, history, '2026-09-25');
+    const prefs = fm.files.get('rules/preferences.md');
+    assert.match(prefs, /饮品甜度：微糖/);
+    assert.match(prefs, /香草：香草（来源 2026-09-25 #3）/);
+    assert.match(prefs, /旧档正文/);
+    assert.doesNotMatch(prefs, /无糖|奶茶|柠檬|抹茶/);
+    assert.equal(fm.files.get('chat/2026-09-24.md'), '历史记录原文');
+    assert.equal(fm.files.get('archive/chat/2026-09-25-upgrade.md'), '升级前的晚间稿全文');
   });
 });

@@ -2,6 +2,75 @@
 // INDEX.md 维护模块 — 200行上限管理、文件归档、L3索引路由
 // 保持 INDEX.md 作为轻伴文件系统的"目录页"
 
+import { dailyIndexSummary } from './daily-memory.js';
+import { memoryIndexSummary } from './experience-memory.js';
+
+export function parseIndex(content) {
+  const rows = new Map();
+  for (const line of (content || '').split('\n')) {
+    const match = line.match(/^- (\S+\.md) — (.+)$/);
+    if (!match) continue;
+    const kinds = match[2].match(/ \[经历:([a-z,]+)\]$/);
+    rows.set(match[1], {
+      path: match[1],
+      summary: kinds ? match[2].slice(0, kinds.index) : match[2],
+      ...(kinds && { experienceKinds: kinds[1].split(',') }),
+    });
+  }
+  return [...rows.values()];
+}
+
+function dayDate(day) {
+  const date = new Date(day + 'T00:00:00Z');
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === day ? date : null;
+}
+
+export function moveDate(day, days) {
+  const date = dayDate(day);
+  if (!date) return null;
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}
+
+function numberOfDays(text) {
+  if (/^\d+$/.test(text)) return Number(text);
+  const digits = '零一二三四五六七八九';
+  const [onesOrTens, ones] = text.replace(/两/g, '二').split('十');
+  if (ones === undefined) return digits.indexOf(onesOrTens);
+  return (onesOrTens ? digits.indexOf(onesOrTens) : 1) * 10 + (ones ? digits.indexOf(ones) : 0);
+}
+
+export function historyDateRange(text, today) {
+  const todayDate = dayDate(today);
+  if (!todayDate) return null;
+  const exact = text.match(/\d{4}-\d{2}-\d{2}/)?.[0];
+  if (exact && dayDate(exact)) return { start: exact, end: exact, strategy: 'exact_date' };
+  const monday = moveDate(today, -((todayDate.getUTCDay() + 6) % 7));
+  const weekday = text.match(/(上周|上星期|本周|这周|这星期|周|星期)([一二三四五六天日])/);
+  if (weekday) {
+    const index = '一二三四五六天日'.indexOf(weekday[2]);
+    const date = moveDate(monday, Math.min(index, 6) - (weekday[1].startsWith('上') ? 7 : 0));
+    return { start: date, end: date, strategy: 'weekday' };
+  }
+  const shortDay = text.match(/前天|昨天|昨日|今天|今日/)?.[0];
+  if (shortDay) {
+    const date = moveDate(today, shortDay === '前天' ? -2 : /昨/.test(shortDay) ? -1 : 0);
+    return { start: date, end: date, strategy: 'relative_day' };
+  }
+  if (/上周|上星期/.test(text)) {
+    return { start: moveDate(monday, -7), end: moveDate(monday, -1), strategy: 'last_week' };
+  }
+  if (/本周|这周|这星期/.test(text)) return { start: monday, end: today, strategy: 'this_week' };
+  if (/上月|上个月|前一个月/.test(text)) {
+    const end = moveDate(today.slice(0, 7) + '-01', -1);
+    return { start: end.slice(0, 7) + '-01', end, strategy: 'last_month' };
+  }
+  const recent = text.match(/(?:最近|近|过去)\s*(\d+|[一二两三四五六七八九十]{1,3})\s*[天日]/);
+  const days = recent ? Math.min(366, numberOfDays(recent[1])) : 0;
+  if (days > 0) return { start: moveDate(today, 1 - days), end: today, strategy: 'recent_n_days' };
+  return null;
+}
+
 export class IndexManager {
   constructor(fileManager) {
     this.fm = fileManager;
@@ -24,6 +93,7 @@ export class IndexManager {
     };
 
     for (const file of files) {
+      if (file.path.startsWith('.meta/')) continue;
       const summary = await this._generateFileSummary(file);
       const entry = { path: file.path, summary, updatedAt: file.updatedAt };
 
@@ -37,7 +107,7 @@ export class IndexManager {
         categories.chat.push(entry);
       } else if (file.path.startsWith('exercise/')) {
         categories.exercise.push(entry);
-      } else if (file.path.startsWith('insights/')) {
+      } else if (file.path.startsWith('insights/') || file.path.startsWith('weekly/')) {
         categories.insights.push(entry);
       } else if (file.path.startsWith('archive/')) {
         categories.archive.push(entry);
@@ -177,108 +247,100 @@ export class IndexManager {
     };
   }
 
-  // L3 索引路由 — 根据查询意图，先读 INDEX.md 再决定加载哪些文件
-  async routeQuery(userText, currentDate) {
-    const indexContent = await this.fm.readFile('INDEX.md');
-    if (!indexContent) return { files: [], strategy: 'no_index' };
-
-    const t = userText.toLowerCase();
-    const filesToRead = [];
-
-    // 策略1：精确日期查询
-    const dateMatch = userText.match(/(\d{4}-\d{2}-\d{2})/);
-    if (dateMatch) {
-      filesToRead.push(`diet/${dateMatch[1]}.md`);
-      filesToRead.push(`chat/${dateMatch[1]}.md`);
-      return { files: filesToRead, strategy: 'exact_date' };
+  async routeQuery(userText, currentDate, indexContent, historyDays = 7) {
+    const text = userText.trim();
+    const range = historyDateRange(text, currentDate);
+    const domains = [];
+    if (/饮食|吃|喝|早餐|午[餐饭]|晚[餐饭]|食物|营养|热量|千卡/.test(text)) domains.push('diet');
+    if (/运动|锻炼|跑步|快走|散步|篮球|健身|游泳|骑行|爬山|消耗/.test(text)) domains.push('exercise');
+    const report = /周报|月报|报告|洞察|insight/i.test(text);
+    const recall = /上次|之前|说过|聊过|提过|有提到|什么时[间候]|哪天/.test(text) || /聊天|对话/.test(text);
+    if (recall) domains.push('chat');
+    if (range && !domains.length && !report && range.strategy !== 'exact_date' && !/记录|发生|做了什么/.test(text)) {
+      return { files: [], strategy: 'no_match' };
+    }
+    if (!range && !report && !recall &&
+      !(domains.length && /查|看看|记录吗|情况|汇总|统计|多少|怎么样|回顾/.test(text))) {
+      return { files: [], strategy: 'no_match' };
     }
 
-    // 策略2：本周/这周
-    if (/本周|这周|这星期/.test(t)) {
-      const end = new Date(currentDate);
-      const start = new Date(end);
-      start.setDate(start.getDate() - 6);
+    const index = indexContent === undefined ? await this.fm.readFile('INDEX.md') : indexContent;
+    const rows = parseIndex(index);
+    if (report) {
+      const candidates = (await this.fm.listFiles()).filter(file => /^(weekly|insights)\/.+\.md$/.test(file.path));
+      const matches = [];
+      for (const { path } of candidates) {
+        const row = rows.find(entry => entry.path === path);
+        const content = path.startsWith('insights/') ? await this.fm.readFile(path) || '' : '';
+        const type = content.match(/^type:[ \t]*(\w+)/m)?.[1];
+        const weekly = path.startsWith('weekly/') || /\/\d{4}-W\d{2}\.md$|\/weekly-habits-/.test(path) || type === 'weekly_report';
+        const monthly = /\/\d{4}-\d{2}\.md$/.test(path) || type === 'monthly_report';
+        if ((/周报/.test(text) && !weekly) || (/月报/.test(text) && !monthly)) continue;
+        const month = monthly ? path.match(/\d{4}-\d{2}/)?.[0] : null;
+        const nextMonth = month && moveDate(month + '-01', 32)?.slice(0, 7);
+        const date = path.match(/\d{4}-\d{2}-\d{2}/)?.[0]
+          || content.match(/^end_date:[ \t]*(\d{4}-\d{2}-\d{2})/m)?.[1]
+          || (nextMonth ? moveDate(nextMonth + '-01', -1) : null);
+        const start = content.match(/^start_date:[ \t]*(\d{4}-\d{2}-\d{2})/m)?.[1]
+          || (month ? month + '-01' : weekly && date ? moveDate(date, -6) : date);
+        if (range && (!date || !start || date < range.start || start > range.end)) continue;
+        matches.push({ path, date, summary: row?.summary });
+      }
+      matches.sort((a, b) => (b.date || b.path).localeCompare(a.date || a.path));
+      return { files: matches.map(item => item.path), strategy: 'reports' };
+    }
 
-      const lines = indexContent.split('\n');
-      for (const line of lines) {
-        const match = line.match(/- (diet\/\d{4}-\d{2}-\d{2}\.md)/);
-        if (match) {
-          const date = match[1].replace('diet/', '').replace('.md', '');
-          if (date >= start.toISOString().substring(0, 10) && date <= end.toISOString().substring(0, 10)) {
-            filesToRead.push(match[1]);
-          }
+    if (recall && !range) {
+      const term = text.replace(/^.*?(?:上次|之前|曾经)(?:我)?(?:说|提|聊)(?:过|到)?/, '')
+        .replace(/^(?:我的|我那台|我的那台)/, '')
+        .replace(/(?:是)?什[么麼]时[候间].*$|(?:是)?哪天.*$|怎么了[？?。！!]*$|怎么样了?[？?。！!]*$|[？?。！!]$/g, '').trim();
+      const matches = rows.filter(row => /^(archive\/)?chat\//.test(row.path))
+        .map(row => ({
+          ...row,
+          score: row.summary.split(/[、，,；;｜|]/).reduce((score, topic) => {
+            const keyword = topic.trim();
+            return score + (keyword.length >= 2 && (text.includes(keyword) || (term.length >= 2 && keyword.includes(term))) ? keyword.length : 0);
+          }, 0),
+        }))
+        .filter(row => row.score > 0)
+        .sort((a, b) => b.score - a.score || b.path.localeCompare(a.path));
+      if (matches.length > 0) return { files: matches.slice(0, 8).map(row => row.path), strategy: 'topic', term };
+      if (term !== text && term.length >= 2 && term.length <= 30) {
+        const paths = (await this.fm.listFiles()).map(file => file.path)
+          .filter(path => /^(archive\/)?chat\/\d{4}-\d{2}-\d{2}\.md$/.test(path))
+          .sort((a, b) => b.slice(-13).localeCompare(a.slice(-13)));
+        const matchingPaths = [];
+        for (const path of paths) {
+          if ((await this.fm.readFile(path))?.includes(term)) matchingPaths.push(path);
+          if (matchingPaths.length >= 3) break;
         }
+        if (matchingPaths.length) return { files: matchingPaths, strategy: 'topic', term };
       }
-      return { files: filesToRead, strategy: 'this_week' };
+      if (domains.length === 1 && domains[0] === 'chat') return { files: [], strategy: 'topic' };
     }
 
-    // 策略3：上月/上个月
-    if (/上月|上个月|前一个月/.test(t)) {
-      const date = new Date(currentDate);
-      date.setMonth(date.getMonth() - 1);
-      const monthStr = date.toISOString().substring(0, 7);
-
-      const lines = indexContent.split('\n');
-      for (const line of lines) {
-        const match = line.match(/- (diet\/(\d{4}-\d{2})-\d{2}\.md)/);
-        if (match && match[2] === monthStr) {
-          filesToRead.push(match[1]);
-        }
-      }
-      return { files: filesToRead, strategy: 'last_month' };
+    const start = range?.start || moveDate(currentDate, 1 - Math.max(1, historyDays));
+    const end = range?.end || currentDate;
+    const prefixes = domains.length ? domains : ['diet', 'chat'];
+    if (!start || !end || start > end) return { files: [], strategy: range?.strategy || 'recent_history' };
+    if (start === end) {
+      return {
+        files: prefixes.map(domain => domain + '/' + start + '.md'),
+        strategy: range?.strategy || 'exact_date',
+      };
     }
-
-    // 策略4：周报/月报查询
-    if (/周报|月报|报告|总结|洞察|insight/.test(t)) {
-      const lines = indexContent.split('\n');
-      for (const line of lines) {
-        const match = line.match(/- (insights\/[^\s]+\.md)/);
-        if (match) filesToRead.push(match[1]);
-      }
-      return { files: filesToRead, strategy: 'insights' };
+    const candidates = await this.fm.listFiles();
+    const files = new Map();
+    for (const { path } of candidates) {
+      const match = path.match(/^(?:archive\/)?(diet|chat|exercise)\/(\d{4}-\d{2}-\d{2})\.md$/);
+      if (!match || !prefixes.includes(match[1]) || match[2] < start || match[2] > end) continue;
+      const key = match[1] + '/' + match[2] + '.md';
+      if (!files.has(key) || path === key) files.set(key, path);
     }
-
-    // 策略4.5：运动记录查询（v3.22.0）— 近 7 天运动日志 + 原始记录 JSON
-    if (/运动|锻炼|跑步|快走|散步|篮球|健身|游泳|骑行|爬山|消耗/.test(t)) {
-      const end = new Date(currentDate);
-      const start = new Date(end);
-      start.setDate(start.getDate() - 6);
-      const lines = indexContent.split('\n');
-      for (const line of lines) {
-        const match = line.match(/- (exercise\/\d{4}-\d{2}-\d{2}\.md)/);
-        if (match) {
-          const date = match[1].replace('exercise/', '').replace('.md', '');
-          if (date >= start.toISOString().substring(0, 10) && date <= end.toISOString().substring(0, 10)) {
-            filesToRead.push(match[1]);
-          }
-        }
-      }
-      filesToRead.push('.meta/exercise-records.json');
-      return { files: filesToRead, strategy: 'exercise' };
-    }
-
-    // 策略5：最近 N 天
-    const recentMatch = userText.match(/最近(\d+)/);
-    if (recentMatch) {
-      const days = parseInt(recentMatch[1]);
-      const end = new Date(currentDate);
-      const start = new Date(end);
-      start.setDate(start.getDate() - days + 1);
-
-      const lines = indexContent.split('\n');
-      for (const line of lines) {
-        const match = line.match(/- (diet\/\d{4}-\d{2}-\d{2}\.md)/);
-        if (match) {
-          const date = match[1].replace('diet/', '').replace('.md', '');
-          if (date >= start.toISOString().substring(0, 10) && date <= end.toISOString().substring(0, 10)) {
-            filesToRead.push(match[1]);
-          }
-        }
-      }
-      return { files: filesToRead, strategy: 'recent_n_days' };
-    }
-
-    return { files: [], strategy: 'no_match' };
+    return {
+      files: [...files.values()].sort((a, b) => b.slice(-13).localeCompare(a.slice(-13))),
+      strategy: range?.strategy || 'recent_history',
+    };
   }
 
   // ===== 内部方法 =====
@@ -306,19 +368,15 @@ export class IndexManager {
       return firstLine ? firstLine.replace('# ', '') : '规则文件';
     }
 
-    if (path.startsWith('diet/')) {
-      const dateStr = path.replace('diet/', '').replace('.md', '');
+    if (/^(archive\/)?diet\//.test(path)) {
+      const dateStr = path.match(/\d{4}-\d{2}-\d{2}/)?.[0] || path.split('/').pop();
       const calMatch = content.match(/total_calories:\s*~?(\d+)/);
       const meals = content.match(/## (\S+)/g) || [];
       const mealList = meals.map(m => m.replace('## ', '')).join(', ');
-      return `${dateStr} | ~${calMatch ? calMatch[1] : '?'} kcal | ${mealList}`;
+      return memoryIndexSummary(path, content, `${dateStr} | ~${calMatch ? calMatch[1] : '?'} kcal | ${mealList}`);
     }
 
-    if (path.startsWith('chat/')) {
-      const dateStr = path.replace('chat/', '').replace('.md', '');
-      const userCount = (content.match(/## 用户/g) || []).length;
-      return `${dateStr} | ${userCount} 轮对话`;
-    }
+    if (/^(archive\/)?chat\//.test(path)) return memoryIndexSummary(path, content, dailyIndexSummary(content));
 
     if (path.startsWith('exercise/')) {
       const dateStr = path.replace('exercise/', '').replace('.md', '');

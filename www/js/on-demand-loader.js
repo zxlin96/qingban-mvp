@@ -6,7 +6,12 @@
 // Strategy 枚举：exact_date / this_week / last_month / insights / recent_n_days / no_match / no_index / summary_recent_n / fallback_full
 // TaskType 枚举：habit_refresh / weekly_report / monthly_report / integrity_check / new_day_welcome
 
-const FILE_PREFIX_WHITELIST = ['diet/', 'chat/', 'insights/', 'archive/'];
+import { budgetHistory, historyBudget } from './context-budget.js';
+import { activeRecallQuery, relatedExperience, relatedTraining, sameExperience } from './experience-memory.js';
+import { moveDate, parseIndex } from './index-manager.js';
+
+const FILE_PREFIX_WHITELIST = ['diet/', 'chat/', 'exercise/', 'weekly/', 'insights/', 'archive/'];
+const EXPERIENCE_PATH = /^(?:archive\/)?(?:chat|diet)\/(\d{4}-\d{2}-\d{2})(?:-upgrade)?\.md$/;
 
 export class OnDemandLoader {
   constructor(indexManager, fileManager) {
@@ -14,8 +19,8 @@ export class OnDemandLoader {
     this.fm = fileManager;
     this._indexCache = null;
     this._indexCacheValid = false;
+    this._indexRevision = 0;
     this._stats = [];
-    this._budgetTokens = window.QINGBAN_SETTINGS?.onDemandTokenBudget ?? 2000;
   }
 
   // ===== 索引缓存 =====
@@ -25,7 +30,10 @@ export class OnDemandLoader {
       return this._indexCache;
     }
     try {
-      this._indexCache = await this.fm.readFile('INDEX.md');
+      const revision = this._indexRevision;
+      const index = await this.fm.readFile('INDEX.md');
+      if (revision !== this._indexRevision) return this._readIndex();
+      this._indexCache = index;
       this._indexCacheValid = true;
       return this._indexCache;
     } catch (e) {
@@ -37,123 +45,104 @@ export class OnDemandLoader {
   invalidateIndexCache() {
     this._indexCache = null;
     this._indexCacheValid = false;
+    this._indexRevision++;
   }
 
-  // ===== 索引摘要提取 =====
-
-  async extractIndexSummary(category) {
-    const indexContent = await this._readIndex();
-    if (!indexContent) return [];
-
-    const prefixMap = { diet: 'diet/', chat: 'chat/', insights: 'insights/' };
-    const prefix = prefixMap[category];
-    if (!prefix) return [];
-
-    const summaries = [];
-    const regex = new RegExp(`- (${prefix}[^\\s]+\\.md) — (.+)`);
-    for (const line of indexContent.split('\n')) {
-      const match = line.match(regex);
-      if (match) {
-        summaries.push({
-          path: match[1],
-          summary: match[2].substring(0, 80)
-        });
-      }
-    }
-    return summaries;
-  }
-
-  // ===== token 估算与预算截断 =====
-
-  _estimateTokens(content) {
-    return Math.ceil(content.length * 1.5);
-  }
-
-  applyTokenBudget(files, budgetTokens) {
-    const kept = [];
-    const omitted = [];
-    let actualTokens = 0;
-
-    for (const file of files) {
-      const fileTokens = this._estimateTokens(file.content);
-      if (actualTokens + fileTokens <= budgetTokens) {
-        kept.push(file);
-        actualTokens += fileTokens;
-      } else {
-        omitted.push({ path: file.path, date: file.date });
-      }
-    }
-
-    if (omitted.length > 0) {
-      kept.push({
-        path: '_omitted_notice',
-        date: null,
-        content: `已省略 ${omitted.length} 条历史记录，可使用 read_file 工具按需获取`
-      });
-    }
-
-    return { kept, omitted, actualTokens };
-  }
-
-  // ===== 对话场景按需加载 =====
-
+  // 对话历史共用一个预算，索引行和省略提示也计入。
   async loadForChat(userText, currentDate) {
-    const indexContent = await this._readIndex();
-
-    // 无索引：降级为仅加载当日文件
-    if (!indexContent) {
-      const todayFiles = await this._readFilesWithWhitelist([
-        `diet/${currentDate}.md`,
-        `chat/${currentDate}.md`
-      ]);
-      const result = {
-        files: todayFiles,
-        strategy: 'no_index',
-        requestedCount: 2,
-        loadedCount: todayFiles.length,
-        savedTokens: 0,
-        indexSummaryLines: []
-      };
-      this._logLoad({ ...result, taskType: null, userText });
-      return result;
+    const settings = window.QINGBAN_SETTINGS || {};
+    const days = settings.historyDays ?? 7;
+    const index = await this._readIndex();
+    const route = await this.indexManager.routeQuery(userText, currentDate, index, days);
+    const budget = historyBudget();
+    const rows = parseIndex(index);
+    const directLookup = ['reports', 'topic'].includes(route.strategy)
+      || (!['no_match', 'relative_day'].includes(route.strategy) && /查|回顾|看看|记录|统计|汇总|哪些|什么|几次/.test(userText));
+    const memories = budget > 0 && !directLookup
+      ? await this._loadRelatedExperiences(userText, currentDate, rows) : [];
+    const indexLines = route.strategy === 'no_match' && days > 0
+      && !memories.length
+      ? rows.filter(row => /^chat\//.test(row.path)
+          && row.path.slice(5, 15) <= currentDate
+          && row.path.slice(5, 15) >= moveDate(currentDate, 1 - days))
+        .sort((a, b) => b.path.localeCompare(a.path)).slice(0, 3)
+        .map(row => '- ' + row.path + ' — ' + row.summary.slice(0, 80))
+      : [];
+    const files = await this._readFilesWithWhitelist(route.files, true);
+    if (route.term) {
+      for (const file of files) {
+        const match = file.content.lastIndexOf(route.term);
+        if (match > 200) file.content = '…\n' + file.content.slice(match - 120);
+      }
     }
-
-    // 路由查询
-    const route = await this.indexManager.routeQuery(userText, currentDate);
-
-    // no_match：不加载文件，只返回索引摘要行
-    if (route.strategy === 'no_match') {
-      const dietSummaries = await this.extractIndexSummary('diet');
-      const chatSummaries = await this.extractIndexSummary('chat');
-      const indexSummaryLines = [
-        ...dietSummaries.map(s => `- ${s.path} — ${s.summary}`),
-        ...chatSummaries.map(s => `- ${s.path} — ${s.summary}`)
-      ];
-      const result = {
-        files: [],
-        strategy: 'no_match',
-        requestedCount: 0,
-        loadedCount: 0,
-        savedTokens: 6000 - this._estimateTokens(indexSummaryLines.join('\n')),
-        indexSummaryLines
-      };
-      this._logLoad({ ...result, taskType: null, userText });
-      return result;
-    }
-
-    // 命中意图：按清单读取
-    const files = await this._readFilesWithWhitelist(route.files);
-    const budgeted = this.applyTokenBudget(files, this._budgetTokens);
+    const contextFiles = [...memories, ...files.filter(file => !memories.some(memory => memory.path === file.path))];
     const result = {
-      files: budgeted.kept,
-      strategy: route.strategy,
-      requestedCount: route.files.length,
-      loadedCount: files.length,
-      savedTokens: 6000 - budgeted.actualTokens,
-      indexSummaryLines: []
+      ...budgetHistory(contextFiles, indexLines, budget),
+      strategy: memories.length && route.strategy === 'no_match' ? 'related_experiences' : route.strategy,
+      requestedCount: route.files.length + memories.length,
+      loadedCount: contextFiles.length,
     };
-    this._logLoad({ ...result, taskType: null, userText });
+    const { text, ...stats } = result;
+    this._logLoad({ ...stats, taskType: null });
     return result;
+  }
+
+  async _loadRelatedExperiences(userText, currentDate, rows) {
+    const { area, kinds } = activeRecallQuery(userText);
+    if (!area && kinds.length === 0) return [];
+    try {
+      const training = area ? await this._findRecentTraining(currentDate, area) : [];
+      const stories = kinds.length > 0 ? await this._findPastExperiences(currentDate, kinds, rows) : [];
+      return [...training.slice(0, 1), ...stories, ...training.slice(1)].slice(0, 2);
+    } catch (error) {
+      console.warn('[OnDemand] 相关旧经历加载失败:', error.message);
+      return [];
+    }
+  }
+
+  async _findRecentTraining(currentDate, area) {
+    const paths = Array.from({ length: 8 }, (_, age) => 'exercise/' + moveDate(currentDate, -age) + '.md');
+    const files = await this._readFilesWithWhitelist(paths, true);
+    return files.map(file => relatedTraining(file.path, file.content, area)).filter(Boolean).slice(0, 2);
+  }
+
+  async _findPastExperiences(currentDate, kinds, rows) {
+    const dated = rows.filter(row => {
+      const date = row.path.match(EXPERIENCE_PATH)?.[1];
+      return date && date < currentDate;
+    });
+    const byDate = (a, b) => b.match(EXPERIENCE_PATH)[1].localeCompare(a.match(EXPERIENCE_PATH)[1])
+      || Number(a.startsWith('archive/')) - Number(b.startsWith('archive/'));
+    const tagged = dated.filter(row => row.experienceKinds?.some(kind => kinds.includes(kind)))
+      .map(row => row.path).sort(byDate).slice(0, 24);
+    const stories = await this._readExperiences(tagged, kinds);
+    // 首次升级与旧备份的索引可能尚无经历标签，按需回查一批旧文件。
+    if (stories.length < 2) {
+      const taggedPaths = new Set(dated.filter(row => row.experienceKinds).map(row => row.path));
+      const candidates = await this.fm.listFilePaths();
+      const legacy = candidates.filter(path => {
+        const date = path.match(EXPERIENCE_PATH)?.[1];
+        return date && date < currentDate && !taggedPaths.has(path);
+      }).sort(byDate).slice(0, 180);
+      for (let offset = 0; offset < legacy.length && stories.length < 6; offset += 12) {
+        stories.push(...await this._readExperiences(legacy.slice(offset, offset + 12), kinds));
+      }
+    }
+    stories.sort((a, b) => b.score - a.score || b.date.localeCompare(a.date));
+    const selected = [];
+    for (const story of stories) {
+      if (!selected.some(item => sameExperience(item.key, story.key))) selected.push(story);
+      if (selected.length === 2) break;
+    }
+    return selected;
+  }
+
+  async _readExperiences(paths, kinds) {
+    const stories = await Promise.all(paths.map(async path => {
+      const content = await this.fm.readFile(path);
+      return content ? relatedExperience(path, content, kinds) : null;
+    }));
+    return stories.filter(Boolean);
   }
 
   // ===== 总结场景按需加载 =====
@@ -193,7 +182,9 @@ export class OnDemandLoader {
       loadedCount: files.length,
       savedTokens: 0
     };
-    this._logLoad({ ...result, taskType, userText: null });
+    this._logLoad({
+      strategy, requestedCount: result.requestedCount, loadedCount: files.length, savedTokens: 0, taskType
+    });
     return result;
   }
 
@@ -230,13 +221,9 @@ export class OnDemandLoader {
 
   _extractPathsFromIndex(prefix, days, baseDate) {
     if (!this._indexCache) return [];
-    const pad = (n) => String(n).padStart(2, '0');
-    const base = new Date(baseDate);
     const dateSet = new Set();
     for (let i = 0; i < days; i++) {
-      const d = new Date(base);
-      d.setDate(d.getDate() - i);
-      dateSet.add(`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`);
+      dateSet.add(moveDate(baseDate, -i));
     }
     const paths = [];
     const regex = new RegExp(`- (${prefix}(\\d{4}-\\d{2}-\\d{2})\\.md)`);
@@ -265,7 +252,7 @@ export class OnDemandLoader {
 
   // ===== 文件读取（带白名单校验） =====
 
-  async _readFilesWithWhitelist(paths) {
+  async _readFilesWithWhitelist(paths, fallbackArchive = false) {
     const files = [];
     for (const path of paths) {
       if (!FILE_PREFIX_WHITELIST.some(p => path.startsWith(p))) {
@@ -273,11 +260,16 @@ export class OnDemandLoader {
         continue;
       }
       try {
-        const content = await this.fm.readFile(path);
+        let source = path;
+        let content = await this.fm.readFile(path);
+        if (!content && fallbackArchive && /^(diet|chat|exercise)\/\d{4}-\d{2}-\d{2}\.md$/.test(path)) {
+          source = 'archive/' + path;
+          content = await this.fm.readFile(source);
+        }
         if (content) {
           const dateMatch = path.match(/(\d{4}-\d{2}-\d{2})/);
           files.push({
-            path,
+            path: source,
             date: dateMatch ? dateMatch[1] : null,
             content
           });
@@ -301,6 +293,7 @@ export class OnDemandLoader {
       delete logEntry.userText;
       console.log('[OnDemand]', logEntry);
       this._stats.push(logEntry);
+      if (this._stats.length > 100) this._stats.shift();
     } catch (e) {
       // 日志写入失败静默忽略
     }

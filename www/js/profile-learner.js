@@ -1,7 +1,9 @@
 // profile-learner.js
 // 用户习惯自动学习模块 — Claude Code 记忆架构的"学习层"
 // 在跨天时用 LLM 分析当日对话,提取用户习惯/生活环境,合并到 rules/learned-habits.md
-// 该文件每次对话固定注入,让 AI 越来越了解用户
+// 该文件每次对话固定注入，存放近期观察。
+
+import { moveDate } from './index-manager.js';
 
 export class ProfileLearner {
   constructor(fileManager, llm, onDemandLoader) {
@@ -279,16 +281,16 @@ ${profile}
   // ===== 刷新习惯总结：基于近 N 天对话重新分析用户习惯 =====
   // 读取 chat/*.md 摘要文件，让 LLM 全量分析后生成全新的习惯档案
   // 返回 { success: bool, summary: string, daysAnalyzed: number }
-  async refreshHabits(days = 21) {
+  async refreshHabits(days = 21, baseDate) {
     // 1. 读取近 N 天的对话摘要 — 按需加载或盲读
     const truncate = window.QINGBAN_SETTINGS?.fileTruncate || 800;
     const chatEntries = [];
+    const now = new Date();
+    const localDate = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+    const currentDate = baseDate || localDate;
 
     if (window.QINGBAN_SETTINGS?.onDemandLoad !== false && this.onDemandLoader) {
       // 按需加载分支：通过索引筛选有记录的日期
-      const pad = (n) => String(n).padStart(2, '0');
-      const now = new Date();
-      const currentDate = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
       const result = await this.onDemandLoader.loadForSummary({
         taskType: 'habit_refresh',
         currentDate,
@@ -302,12 +304,8 @@ ${profile}
       }
     } else {
       // 回退分支：原盲读循环
-      const pad = (n) => String(n).padStart(2, '0');
-      const now = new Date();
       for (let i = 0; i < days; i++) {
-        const d = new Date(now);
-        d.setDate(d.getDate() - i);
-        const dateStr = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+        const dateStr = moveDate(currentDate, -i);
         const content = await this.fm.readFile(`chat/${dateStr}.md`);
         if (content) {
           const trimmed = content.length > truncate
@@ -369,7 +367,7 @@ ${profile}
 
 分析规则：
 1. **基于证据**：只记录对话中【明确提到】或【可合理推断】的行为模式，绝不臆测
-2. **频率标注**：对每个习惯，标注出现频率（如"经常""偶尔""约X次/周"），让用户知道一致性
+2. **观察与依据**：对推测标注「近期观察」，附来源日期和频率；单次行为只能作为当日记录，不据此推断偏好。已确认饮食偏好由单独的档案管理。
 3. **去旧换新**：如果现有档案中的条目在近 ${actualDays} 天对话中完全没出现，且不是永久性信息（如过敏），可以移除或标注"近期未观察到"
 4. **保留永久信息**：过敏、身体限制等永久性信息必须保留
 5. **发现新规律**：从对话中识别饮食习惯、用餐时间偏好、运动规律、作息模式、工作环境、情绪触发因素等

@@ -25,6 +25,11 @@ export function mockFm(initial = {}) {
       files.set(p, (files.get(p) || '') + c + '\n');
       return `已追加 ${p}（${c.length} 字）`;
     },
+    updateFiles: async (paths, update) => {
+      const writes = update(Object.fromEntries(paths.map(p => [p, files.get(p) ?? null])));
+      for (const [path, content] of Object.entries(writes)) files.set(path, content);
+      return writes;
+    },
     searchFiles: async () => [],
     deleteFile: async (p) => {
       files.delete(p);
@@ -35,6 +40,7 @@ export function mockFm(initial = {}) {
     },
     listFiles: async () => [...files.entries()].map(([path, content]) => ({ path, updatedAt: '', size: content.length }))
       .sort((a, b) => a.path.localeCompare(b.path)),
+    listFilePaths: async () => [...files.keys()],
   };
 }
 

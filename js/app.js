@@ -3,17 +3,34 @@
 
 // ===== 版本号 =====
 // 每次发布修改版本号，App 启动时显示在顶栏，点击可查看 CHANGELOG
-const APP_VERSION = '3.31.0';
+const APP_VERSION = '3.33.0';
 const APP_VERSION_DATE = '2026-12-03';
 // 暴露版本到全局：启动诊断横幅据此判断新包是否真的加载到了最新代码
 window.__qbVersion = APP_VERSION;
 
 // 跨天后台结算的断点续跑快照（含昨日历史快照 + 步骤状态，结算完成后删除）
 const ROLLOVER_PENDING_KEY = '.meta/rollover-pending.json';
-// 晚间草稿预生成标记（记录当天草稿覆盖到的 historyLen，跨天结算据此秒过摘要步骤）
+// 晚间草稿预生成标记与候选摘要，正式日报在跨天后提交
 const DRAFT_KEY = '.meta/daily-draft.json';
 
 const CHANGELOG = [
+  {
+    ver: '3.33.0', date: '2026-12-03',
+    items: [
+      '新增按当前情景主动回忆旧经历，支持饮食复盘、作息与目标变化、里程碑和相关训练',
+      '每日精选有用户证据的重要经历，合并重复内容，保留原始存档与可核对的来源',
+      '查看上下文标记主动回忆的来源，区分真实经历、转述和建议'
+    ]
+  },
+  {
+    ver: '3.32.0', date: '2026-12-03',
+    items: [
+      '修复每日摘要调用，复用有效晚间草稿，超时保存对话全文，跨天重试防重复写入',
+      '新增明确饮食偏好整理，保留来源日期，近期推测作为参考，旧记录可继续查询',
+      '改善按记账日查询饮食、运动、周报与对话，限制自动历史材料和只读工具结果的大小',
+      '「查看上下文」展示实际请求的召回来源、工具和逐轮输入量'
+    ]
+  },
   {
     ver: '3.31.0', date: '2026-12-03',
     items: [
@@ -675,6 +692,7 @@ import { MockLLM } from './mock-llm.js';
 import { SparkLLM } from './spark-llm.js';
 import { LLMService } from './llm-service.js';
 import { ChatManager } from './chat-manager.js';
+import { dailyMessages, messageText, PREFERENCES_PATH, snapshotSignature } from './daily-memory.js';
 import { ProfileLearner } from './profile-learner.js';
 import { DietRecorder } from './diet-recorder.js';
 import { AutoDream } from './auto-dream.js';
@@ -1119,7 +1137,10 @@ class App {
 
     const yesterdayDate = this.chatManager.currentDate;
     // 快照昨日历史（剥离 _displayPhotos 的 base64 大图防止快照膨胀；识别文字 _recognition 保留）
-    const snapshotHistory = this.chatManager.history.map(({ _displayPhotos, ...rest }) => rest);
+    const snapshotHistory = this.chatManager.history.map(({ _displayPhotos, ...rest }) => ({
+      ...rest,
+      ...(_displayPhotos?.length && { _hasPhoto: true }),
+    }));
 
     // 前台：立即切到今天，用户可直接聊天
     this.chatManager.currentDate = todayStr;
@@ -1307,11 +1328,14 @@ class App {
 
   // ===== 层1 · 晚间草稿预生成（22:00+ 静默生成当日摘要，跨天时秒过摘要步骤）=====
   async _maybePregenerateDraft() {
+    if (this._dailyDraftActive || this._rolloverBgActive || this.isProcessing) return;
+    this._dailyDraftActive = true;
     try {
-      if (this._rolloverBgActive || this.isProcessing) return;
       const now = new Date();
       const today = this.chatManager.currentDate;
-      if (today !== this.chatManager._getToday()) return; // 熬夜时段不预生成
+      if (now.getHours() < 22 || today !== this.chatManager._getToday()) return;
+      const messages = dailyMessages(this.chatManager.history);
+      const signature = await snapshotSignature(messages);
       let marker = null;
       try {
         marker = JSON.parse((await this.fm.readFile(DRAFT_KEY)) || 'null');
@@ -1319,24 +1343,22 @@ class App {
       if (marker && marker.date !== today) marker = null; // 旧日期的草稿标记视为无
       const decision = ChatManager.pregenerateDraftDecision({
         marker,
-        historyLen: this.chatManager.history.length,
+        historyLen: messages.length,
+        signature,
         now,
       });
       if (!decision.run) return;
-      // 先写标记再生成：失败不会每分钟空转；用户继续聊（historyLen 增长）会自然触发重试
-      await this.fm.writeFile(DRAFT_KEY, JSON.stringify({
-        date: today,
-        historyLen: this.chatManager.history.length,
-        lastAttempt: now.toISOString(),
-      }));
-      await this._stepTimeout(
-        this.chatManager.saveDailySummary(this.llm, this.chatManager.history, today, { skipIndex: true }),
-        150000,
-        '晚间草稿'
-      );
-      console.log('[晚间草稿] 今日摘要已预生成:', today);
+      const attempt = JSON.stringify({ date: today, signature, lastAttempt: now.toISOString() });
+      await this.fm.writeFile(DRAFT_KEY, attempt);
+      const result = await this.chatManager.prepareDailySummary(this.llm, messages, today);
+      if (result && this.chatManager.currentDate === today && !this._rolloverBgActive) {
+        await this.fm.updateFiles([DRAFT_KEY], current => current[DRAFT_KEY] === attempt
+          ? { [DRAFT_KEY]: JSON.stringify({ ...JSON.parse(attempt), result }) } : {});
+      }
     } catch (e) {
       console.warn('[晚间草稿] 预生成失败（不影响跨天流程）:', e.message);
+    } finally {
+      this._dailyDraftActive = false;
     }
   }
 
@@ -1374,19 +1396,13 @@ class App {
         if (this._dtUpdateStep) this._dtUpdateStep(0, 'done');
       } else {
         try {
-          let draftHit = false;
+          let draft = null;
           try {
-            const marker = JSON.parse((await this.fm.readFile(DRAFT_KEY)) || 'null');
-            const draftFile = marker && marker.date === yesterdayDate
-              ? await this.fm.readFile(`chat/${yesterdayDate}.md`) : null;
-            draftHit = !!(draftFile && marker.historyLen >= yesterdayHistory.length);
+            draft = JSON.parse((await this.fm.readFile(DRAFT_KEY)) || 'null');
           } catch (_) {}
-          if (draftHit) {
-            console.log('[DayRollover] 晚间草稿已覆盖昨日全部消息，摘要步骤秒过');
-          } else {
-            await this._stepTimeout(this.chatManager.saveDailySummary(this.llm, yesterdayHistory, yesterdayDate), 150000, '昨日摘要');
-          }
-          if (this._dtUpdateStep) this._dtUpdateStep(0, 'done');
+          const summary = await this.chatManager.saveDailySummary(this.llm, yesterdayHistory, yesterdayDate, { draft });
+          this._onDailySummarySaved(summary);
+          if (this._dtUpdateStep) this._dtUpdateStep(0, 'done', null, summary?.mode === 'fallback' ? '已保存对话全文' : null);
         } catch (e) {
           console.error('[DayRollover] 摘要失败:', e.message);
           if (this._dtUpdateStep) this._dtUpdateStep(0, 'error', e.message);
@@ -1428,11 +1444,11 @@ class App {
           } else {
             let refreshResult;
             try {
-              refreshResult = await this._stepTimeout(this.profileLearner.refreshHabits(21), 150000, '习惯刷新');
+              refreshResult = await this._stepTimeout(this.profileLearner.refreshHabits(21, yesterdayDate), 150000, '习惯刷新');
             } catch (e1) {
               console.warn('[DayRollover] 习惯刷新首次失败，10s 后重试:', e1.message);
               await new Promise((r) => setTimeout(r, 10000));
-              refreshResult = await this._stepTimeout(this.profileLearner.refreshHabits(21), 150000, '习惯刷新');
+              refreshResult = await this._stepTimeout(this.profileLearner.refreshHabits(21, yesterdayDate), 150000, '习惯刷新');
             }
             console.log('[DayRollover] 习惯刷新:', refreshResult.summary);
             await this.profileLearner.markRefreshed(yesterdayDate);
@@ -1815,6 +1831,7 @@ class App {
       if (!st.shouldRun || st.hasWeekReport) return;
 
       await this._stepTimeout(this.autoDream.run(todayStr), 600000, 'Auto Dream');
+      this.onDemandLoader.invalidateIndexCache();
       await this.fm.writeFile('.meta/autodream.json', JSON.stringify({ lastRun: todayStr, updatedAt: new Date().toISOString() }));
       this._showNotificationBanner({ type: 'custom', title: 'Auto Dream 完成', message: '周报/月报/模式洞察已更新，可在功能菜单查看' });
       await this.renderFileTree();
@@ -2149,11 +2166,9 @@ ${summaries.join('\n\n---\n\n')}
     if (!conversationText.trim()) return;
 
     // 构建审查 prompt
-    const fileList = await this.fm.listFiles();
     const currentDiet = existingDiet || '(无)';
     const currentMetrics = await this.fm.readFile('BODY_METRICS.md') || '(无)';
     const currentAllergies = await this.fm.readFile('rules/allergies.md') || '(无)';
-    const currentPreferences = await this.fm.readFile('rules/preferences.md') || '(无)';
     const currentFoodTypes = await this.fm.readFile('rules/food-types.md') || '(无)';
     const currentExercise = await this.fm.readFile('rules/exercise.md') || '(无)';
 
@@ -2176,9 +2191,6 @@ ${currentMetrics}
 ### rules/allergies.md（过敏忌口）
 ${currentAllergies}
 
-### rules/preferences.md（饮食偏好）
-${currentPreferences}
-
 ### rules/food-types.md（食物种类）
 ${currentFoodTypes}
 
@@ -2190,9 +2202,8 @@ ${currentExercise}
 1. **饮食记录**：用户提到吃了什么/喝了什么，但 diet/${date}.md 里没有 → 需要补充
 2. **体重数据**：用户提到体重数字，但 BODY_METRICS.md 里没有这一天记录 → 需要更新
 3. **过敏/忌口**：用户提到新的过敏或忌口，但 allergies.md 里没有 → 需要更新
-4. **饮食偏好**：用户提到口味/习惯，但 preferences.md 里没有 → 需要更新
-5. **运动情况**：用户提到运动/能力/限制，但 exercise.md 里没有 → 需要更新
-6. **食物种类**：对话中出现新食物（尤其图片识别结果），但 food-types.md 对应分类里没有 → 需要更新
+4. **运动情况**：用户提到运动/能力/限制，但 exercise.md 里没有 → 需要更新
+5. **食物种类**：对话中出现新食物（尤其图片识别结果），但 food-types.md 对应分类里没有 → 需要更新
 
 ## 输出格式
 请用 JSON 格式输出检查结果，列出需要更新的文件和内容：
@@ -2231,8 +2242,9 @@ ${currentExercise}
       }
 
       // 执行更新
+      const auditPaths = ['diet/' + date + '.md', 'BODY_METRICS.md', 'rules/allergies.md', 'rules/food-types.md', 'rules/exercise.md'];
       for (const update of updates) {
-        if (!update.file || !update.content) continue;
+        if (!auditPaths.includes(update?.file) || !update.content) continue;
         try {
           if (update.action === 'create') {
             await this.fm.writeFile(update.file, update.content);
@@ -2973,7 +2985,7 @@ ${habits}
       this.chatManager.addUserPhotoMessage(text || '', photos, recognition);
     } else {
       userContent = text;
-      this.chatManager.addUserMessage(text);
+      this.chatManager.addUserMessage(text, overrideText !== null);
     }
 
     // 保存上下文用于网络中断后重试（userContent 已含识别文字，重试不会重复识别）
@@ -3322,11 +3334,16 @@ ${habits}
       thinking = full;
       if (bubble) this._updateStreamingMessage(bubble, fullText, thinking, false, curTool);
     };
+    const messageIndex = this.chatManager.history.length - 1;
+    const message = this.chatManager.history[messageIndex];
+    const preferenceSource = message?.role === 'user' && !message._systemGenerated ? {
+      messageIndex, userText: messageText(message), date: this.chatManager.currentDate,
+    } : null;
     const result = await this.llmService.chatStream(
       userContent,
       // 末尾的当前用户消息由 userContent 携带，不重复发送（修复历史版本每条请求双发最新消息的问题）
       this.chatManager.getHistoryForRequest(),
-      { currentDate: this.chatManager.currentDate },
+      { currentDate: this.chatManager.currentDate, preferenceSource },
       onText, onTool, onThinking
     );
     this.hideTyping();
@@ -3811,7 +3828,7 @@ ${habits}
     const dietFiles = files.filter(f => f.path.startsWith('diet/')).sort((a, b) => b.path.localeCompare(a.path));
     const chatFiles = files.filter(f => f.path.startsWith('chat/')).sort((a, b) => b.path.localeCompare(a.path));
     const exerciseFiles = files.filter(f => f.path.startsWith('exercise/')).sort((a, b) => b.path.localeCompare(a.path));
-    const insightFiles = files.filter(f => f.path.startsWith('insights/')).sort((a, b) => b.path.localeCompare(a.path));
+    const insightFiles = files.filter(f => /^(insights|weekly)\//.test(f.path)).sort((a, b) => b.path.localeCompare(a.path));
 
     if (dietFiles.length > 0) groups.push({ label: '饮食记录', files: dietFiles });
     if (chatFiles.length > 0) groups.push({ label: '对话摘要', files: chatFiles });
@@ -3919,6 +3936,7 @@ ${habits}
 
     try {
       const result = await this.autoDream.run(this.chatManager.currentDate);
+      this.onDemandLoader.invalidateIndexCache();
 
       // 生成结果报告
       let report = '**Auto Dream 完成！**\n\n';
@@ -4019,9 +4037,15 @@ ${habits}
   }
 
   // ===== 模拟次日 =====
+  _onDailySummarySaved(summary) {
+    if (!summary) return;
+    this.onDemandLoader.invalidateIndexCache();
+    if (summary.preferencesChanged) this.llmService._invalidatePrefixCache(PREFERENCES_PATH);
+  }
+
   async advanceDay() {
     // 传入 profileLearner,在清空历史前学习当日对话
-    await this.chatManager.advanceDay(this.profileLearner, this.llm);
+    await this.chatManager.advanceDay(this.profileLearner, this.llm, summary => this._onDailySummarySaved(summary));
     this.updateDateBadge();
 
     // 重建 INDEX.md（包含新的对话摘要）
@@ -4577,88 +4601,35 @@ updated: ${profile.startDate}
 
   async showContext() {
     document.getElementById('contextOverlay').style.display = 'flex';
-    document.getElementById('contextContent').innerHTML = '<div style="text-align:center;color:var(--muted);padding:20px;">加载中...</div>';
-
-    try {
-      // 构建系统提示词（与实际发送的一致）
-      const systemPrompt = await this.llmService.buildSystemPrompt({
-        currentDate: this.chatManager.currentDate
-      });
-
-      // 获取对话历史
-      const history = this.chatManager.getHistory();
-
-      // 获取工具定义
-      const tools = this.llmService.getToolDefinitions();
-
-      // 组装完整上下文预览
-      let html = '';
-
-      // 1. 系统提示词
-      html += `<div style="margin-bottom:16px;">`;
-      html += `<div style="font-size:13px;color:var(--accent);font-weight:700;margin-bottom:6px;">📋 系统提示词 (system) — ${systemPrompt.length} 字</div>`;
-      html += `<div style="background:var(--bg3);border-radius:8px;padding:10px;max-height:300px;overflow-y:auto;border:1px solid var(--rule);">${this.formatMarkdown(systemPrompt)}</div>`;
-      html += `</div>`;
-
-      // 2. 对话历史
-      html += `<div style="margin-bottom:16px;">`;
-      html += `<div style="font-size:13px;color:var(--accent);font-weight:700;margin-bottom:6px;">💬 对话历史 (${history.length} 条)</div>`;
-      if (history.length === 0) {
-        html += `<div style="color:var(--muted);padding:8px;font-size:12px;">（当天暂无对话历史）</div>`;
-      } else {
-        history.forEach((msg, i) => {
-          const role = msg.role === 'user' ? '👤 user' : '🤖 assistant';
-          let content = msg.content;
-          if (Array.isArray(content)) {
-            content = content.map(c => c.type === 'text' ? c.text : `[图片]`).join(' + ');
-          }
-          html += `<div style="background:var(--bg3);border-radius:6px;padding:8px 10px;margin-bottom:4px;font-size:11px;border-left:3px solid ${msg.role === 'user' ? 'var(--accent)' : 'var(--rule)'};">`;
-          html += `<div style="color:var(--muted2);margin-bottom:2px;">${role}</div>`;
-          html += `<div style="color:var(--text);white-space:pre-wrap;">${this._escapeHtml(String(content).substring(0, 500))}${content.length > 500 ? '...' : ''}</div>`;
-          html += `</div>`;
-        });
-      }
-      html += `</div>`;
-
-      // 3. 工具定义
-      html += `<div style="margin-bottom:16px;">`;
-      html += `<div style="font-size:13px;color:var(--accent);font-weight:700;margin-bottom:6px;">🔧 工具定义 (${tools.length} 个)</div>`;
-      tools.forEach(tool => {
-        const fn = tool.function;
-        html += `<div style="background:var(--bg3);border-radius:6px;padding:8px 10px;margin-bottom:4px;font-size:11px;">`;
-        html += `<div style="color:var(--text);font-weight:600;">${fn.name}</div>`;
-        html += `<div style="color:var(--muted);margin-top:2px;">${fn.description || ''}</div>`;
-        html += `</div>`;
-      });
-      html += `</div>`;
-
-      // 4. 统计摘要
-      const historyChars = history.reduce((sum, m) => {
-        const c = Array.isArray(m.content) ? JSON.stringify(m.content) : m.content;
-        return sum + String(c || '').length;
-      }, 0);
-      const totalChars = systemPrompt.length + historyChars;
-      const estTokens = Math.round(totalChars / 1.5);
-
-      html += `<div style="background:var(--bg2);border-radius:8px;padding:10px;font-size:12px;border:1px solid var(--rule);">`;
-      html += `<div style="color:var(--accent);font-weight:700;margin-bottom:6px;">📊 统计</div>`;
-      html += `<div style="color:var(--muted);">系统提示词: <span style="color:var(--text);">${systemPrompt.length} 字</span></div>`;
-      html += `<div style="color:var(--muted);">对话历史: <span style="color:var(--text);">${historyChars} 字 (${history.length} 条)</span></div>`;
-      html += `<div style="color:var(--muted);">工具定义: <span style="color:var(--text);">${tools.length} 个</span></div>`;
-      html += `<div style="color:var(--muted);margin-top:4px;border-top:1px solid var(--rule);padding-top:4px;">预估总 Token: <span style="color:var(--accent);font-weight:700;">~${estTokens}</span></div>`;
-      html += `</div>`;
-
-      document.getElementById('contextContent').innerHTML = html;
-    } catch (e) {
-      document.getElementById('contextContent').innerHTML = `<div style="color:var(--danger);padding:20px;">加载失败: ${e.message}</div>`;
-      console.error('[查看上下文] 失败:', e);
+    const target = document.getElementById('contextContent');
+    const request = this.llmService.lastRequest;
+    if (!request) {
+      target.textContent = '发送一条对话后，这里会显示实际请求的上下文。';
+      return;
     }
-  }
-
-  _escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
+    const { sources, rounds, tools, conversation } = request;
+    const sourceList = sources.map(source =>
+      '<li><code>' + escapeHtml(source.path) + '</code>'
+      + (source.experience ? ' · 主动回忆' : source.excerpt ? ' · 片段' : source.index ? ' · 索引' : '') + '</li>').join('');
+    const roundRows = rounds.map((round, index) => '<tr><td>' + (index + 1)
+      + '</td><td>约 ' + round.estimatedTokens.toLocaleString() + (round.images ? '（另有 ' + round.images + ' 张图）' : '')
+      + '</td><td>' + (round.inputTokens?.toLocaleString() ?? '未返回') + '</td></tr>').join('');
+    target.innerHTML = [
+      '<h3>历史召回</h3>',
+      '<p>约 ' + request.recalledTokens.toLocaleString() + ' / ' + request.historyBudget.toLocaleString() + ' tokens'
+        + (request.omittedCount ? ' · 省略 ' + request.omittedCount + ' 个相关文件' : '') + '</p>',
+      sourceList ? '<ul class="md-list">' + sourceList + '</ul>' : '<p>本轮未附历史文件。</p>',
+      '<h3>系统提示词与工具</h3>',
+      '<p>系统提示词约 ' + request.systemTokens.toLocaleString() + ' tokens。工具定义 '
+        + tools.length + ' 个，共 ' + request.toolSchemaChars.toLocaleString() + ' 字符。</p>',
+      '<details><summary>工具名称</summary><p>' + tools.map(escapeHtml).join('、') + '</p></details>',
+      '<details><summary>实际系统提示词</summary><pre class="md-code">' + escapeHtml(request.systemPrompt) + '</pre></details>',
+      '<details><summary>实际对话消息</summary><pre class="md-code">'
+        + escapeHtml(conversation.map(message => '[' + message.role + '] ' + (message.text || '')).join('\n\n')) + '</pre></details>',
+      '<h3>各轮输入量</h3>',
+      '<table class="md-table"><thead><tr><th>轮次</th><th>本地估算</th><th>模型用量</th></tr></thead><tbody>'
+        + roundRows + '</tbody></table>',
+    ].join('');
   }
 
   // ===== 模型设置 =====
@@ -5319,9 +5290,9 @@ updated: ${profile.startDate}
 
     // get_exercise_status — 查询运动状态（当日明细 + 近 7 天汇总）
     this.llmService.onGetExerciseStatus = async (date) => {
-      const targetDate = date || this.exerciseManager._getToday();
+      const targetDate = date || this.chatManager.currentDate;
       const day = await this.exerciseManager.getDaySummary(targetDate);
-      const week = await this.exerciseManager.getWeekSummary(7);
+      const week = await this.exerciseManager.getWeekSummary(7, targetDate);
       return {
         date: targetDate,
         today: {
@@ -5752,6 +5723,7 @@ updated: ${profile.startDate}
 
   // 注册宠物工具回调到 LLMService（pet_status / pet_care）+ 数据变化联动 UI
   _registerPetCallbacks() {
+    this.llmService.onGetPetName = async () => (await this.petManager.getState())?.name;
     // pet_status — AI 查询宠物状态（摘要行同时用于 buildSystemPrompt 动态注入）
     this.llmService.onGetPetStatus = async () => {
       const state = await this.petManager.getState();
@@ -7465,8 +7437,8 @@ ${dayLog || '（昨日无修行动态）'}
     // 近 7 天运动明细（v3.22.0 运动板块）
     let exerciseText = '';
     try {
-      const exerciseRecords = await this.exerciseManager.getRecentRecords(7).then(rs => rs.filter(r => r.date >= startDate && r.date <= endDate));
-      const exerciseWeek = await this.exerciseManager.getWeekSummary(7);
+      const exerciseRecords = await this.exerciseManager.getRecentRecords(7, endDate);
+      const exerciseWeek = await this.exerciseManager.getWeekSummary(7, endDate);
       exerciseText = ExerciseManager.buildWeeklySummaryText(exerciseWeek, exerciseRecords);
     } catch (e) {
       console.warn('[周报] 运动汇总失败:', e.message);

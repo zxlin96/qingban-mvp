@@ -229,10 +229,10 @@ export class ExerciseManager {
   }
 
   // 近 N 天记录（按日期倒序分组的原始数组，日期升序）
-  async getRecentRecords(days = 7) {
+  async getRecentRecords(days = 7, endDate = this._getToday()) {
     const records = await this._loadRecords();
-    const start = this._addDays(this._getToday(), -(days - 1));
-    return records.filter(r => r.date >= start && r.date <= this._getToday());
+    const start = this._addDays(endDate, -(days - 1));
+    return records.filter(r => r.date >= start && r.date <= endDate);
   }
 
   // 单日汇总
@@ -248,12 +248,11 @@ export class ExerciseManager {
   }
 
   // 近 N 天周汇总（趋势面板与周报共用）
-  async getWeekSummary(days = 7) {
-    const records = await this.getRecentRecords(days);
-    const today = this._getToday();
+  async getWeekSummary(days = 7, endDate = this._getToday()) {
+    const records = await this.getRecentRecords(days, endDate);
     const daysList = [];
     for (let i = days - 1; i >= 0; i--) {
-      const date = this._addDays(today, -i);
+      const date = this._addDays(endDate, -i);
       const dayRecords = records.filter(r => r.date === date);
       daysList.push({
         date,

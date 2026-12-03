@@ -22,6 +22,34 @@ const IMG_MESSAGES = [
   ] },
 ];
 
+test('每日摘要通过 OpenAI 和 Anthropic 适配器读取结构化结果', async () => {
+  const service = new SparkLLM();
+  const summary = { summary: '用户提到换班', topics: ['换班'], preferences: [] };
+  const input = [{ role: 'user', content: '准备换班\n[图片识别] 夜班表', userText: '准备换班', messageIndex: 0 }];
+  const calls = [];
+  service._request_openai = async payload => {
+    calls.push(payload);
+    return { choices: [{ message: { content: 'JSON 如下\n' + JSON.stringify(summary) } }] };
+  };
+  service._request_anthropic = async payload => {
+    calls.push(payload);
+    return { content: [{ type: 'text', text: JSON.stringify(summary) }] };
+  };
+  try {
+    window.QINGBAN_CONFIG.apiFormat = 'openai';
+    assert.deepEqual(await service.generateDailySummary(input, '2026-12-03'), summary);
+    window.QINGBAN_CONFIG.apiFormat = 'anthropic';
+    assert.deepEqual(await service.generateDailySummary(input, '2026-12-03'), summary);
+  } finally {
+    window.QINGBAN_CONFIG.apiFormat = 'openai';
+  }
+  for (const payload of calls) {
+    const body = JSON.parse(payload.messages.at(-1).content);
+    assert.equal(body.date, '2026-12-03');
+    assert.deepEqual(body.messages, input);
+  }
+});
+
 describe('格式转换（OpenAI → Anthropic）', () => {
   test('_hasImages 检测数组 content 中的图片', () => {
     const svc = new SparkLLM();
