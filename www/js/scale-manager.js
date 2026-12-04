@@ -18,6 +18,8 @@
 // 注意：秤只吐「体重+阻抗」，体脂率/水分/肌肉/骨量/内脏脂肪/蛋白质全部是
 // App 端用官方公式算出来的（下方 bodyFatPercent/bodyComposition）。
 
+import { BODY_HISTORY_KEY, BODY_METRICS_KEY, makeBodyMeasurement, upsertBodyMeasurement } from './body-measurements.js';
+
 // ===== AFU B1 协议常量 =====
 
 export const AFU = {
@@ -764,11 +766,10 @@ export function parseProfileMd(md) {
 // 与 AI 的写入格式完全一致（CLAUDE.md 规范：| MM-DD | 体重 | 变化 |），
 // AI 每轮对话都会被注入该文件内容，落盘即对 AI 可见。
 // now: Date（可注入测试时间）。historyRecords: 会话开始时导出的历史记录（可选，补表用）。
-export async function recordBodyMeasurement(fm, measurement, profile, now = new Date(), historyRecords = []) {
-  const existing = await fm.readFile('BODY_METRICS.md') || '';
+function buildBodyMetrics(existing, measurement, profile, now, historyRecords, effectiveDate) {
   const md = measurement.timestamp ? new Date(measurement.timestamp * 1000) : now;
-  const mmdd = `${String(md.getMonth() + 1).padStart(2, '0')}-${String(md.getDate()).padStart(2, '0')}`;
-  const yyyy = String(md.getFullYear()).padStart(4, '0');
+  const mmdd = effectiveDate?.slice(5) ?? `${String(md.getMonth() + 1).padStart(2, '0')}-${String(md.getDate()).padStart(2, '0')}`;
+  const yyyy = effectiveDate?.slice(0, 4) ?? String(md.getFullYear()).padStart(4, '0');
   const weightKg = measurement.weightKg;
   const kg1 = Math.round(weightKg * 10) / 10;
 
@@ -852,9 +853,27 @@ export async function recordBodyMeasurement(fm, measurement, profile, now = new 
     content = `---\nupdated: ${dateStr}\n---\n\n# 身体指标追踪\n\n${latestBlock}\n\n${tableBlock}\n`;
   }
 
-  await fm.writeFile('BODY_METRICS.md', content.trimEnd() + '\n');
+  return { content: content.trimEnd() + '\n', result: { prevWeight, diff, bmi, bmr, addedRow: !dup, dateStr } };
+}
+
+export async function recordBodyMeasurement(fm, measurement, profile, now = new Date(), historyRecords = []) {
+  const entry = await makeBodyMeasurement(measurement, profile, now);
+  const paths = entry ? [BODY_METRICS_KEY, BODY_HISTORY_KEY] : [BODY_METRICS_KEY];
+  let result;
+  await fm.updateFiles(paths, current => {
+    const previous = current[BODY_METRICS_KEY] || '';
+    const updated = buildBodyMetrics(previous, measurement, profile, now, historyRecords, entry?.date);
+    result = updated.result;
+    return {
+      [BODY_METRICS_KEY]: updated.content,
+      ...(entry && { [BODY_HISTORY_KEY]: upsertBodyMeasurement(current[BODY_HISTORY_KEY], previous, entry) })
+    };
+  });
+  const { dateStr, diff, prevWeight } = result;
+  const dup = !result.addedRow;
+  const kg1 = Math.round(measurement.weightKg * 10) / 10;
   scaleLog('I', `BODY_METRICS.md 已更新: ${dateStr} ${kg1.toFixed(1)}kg（上次 ${prevWeight === null ? '无' : prevWeight.toFixed(1) + 'kg'}，${dup ? '同日同重跳过追加' : `diff=${diff === null ? '-' : diff}，新增趋势行`}，历史补录 ${historyRecords.length} 条）`);
-  return { prevWeight, diff, bmi, bmr, addedRow: !dup, dateStr };
+  return result;
 }
 
 // ===== BLE 会话管理 =====
@@ -1547,7 +1566,7 @@ export class ScaleManager {
     session.done = true;
     session.timers.forEach(clearTimeout);
     scaleLog('I', `测量结果确定: ${(raw.weightKg).toFixed(2)}kg 阻抗=${raw.impedanceOhm ?? '无'} 来源=${raw.source}（历史记录 ${session.historyRecords.length} 条）`);
-    session.resultResolve && session.resultResolve({ ...raw, historyRecords: session.historyRecords });
+    session.resultResolve && session.resultResolve({ ...raw, deviceId: session.deviceId, protocol: session.protocol, historyRecords: session.historyRecords });
 
     // B1：尽力复位秤（FINAL profile + 时间同步 + sync，武装下一次称重）；沃莱断开即可
     if (session.protocol !== 'welland') {

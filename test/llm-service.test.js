@@ -24,7 +24,7 @@ test('健康动态解读使用有来源的本轮事实，工具执行保持只�
   const { tools, messages, requestContext } = await svc._prepareChat('请解读这天的饮食记录', [], {
     currentDate: healthReview.date, healthReview
   });
-  assert.deepEqual(tools.map(tool => tool.function.name).sort(), ['ask_user', 'get_exercise_status', 'read_file', 'search_files']);
+  assert.deepEqual(tools.map(tool => tool.function.name).sort(), ['ask_user', 'get_exercise_status', 'lookup_food_nutrition', 'read_file', 'search_files']);
   assert.match(messages[0].content, /本轮健康记录解读[\s\S]*"total":560/);
   assert.deepEqual(svc.lastRequest.sources[0], { path: healthReview.paths[0], label: '健康动态' });
   const maliciousWrite = toolCall('write_file', { path: healthReview.paths[0], content: '模型试图覆盖记录' });

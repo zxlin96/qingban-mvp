@@ -30,7 +30,7 @@ test('称重自动选数字、点图和折线，超过七天的间隔保留断�
   const card = buildHealthFeed({ today, weights: [...weights, { date: today, weight: 80.6 }] })[0];
   assert.equal(card.facts.baselineKg, 80);
   assert.equal(card.facts.baselineDays, 7);
-  assert.match(card.title, /高 0\.6 公斤/);
+  assert.match(card.title, /上升了 0\.6 公斤/);
 });
 
 test('营养选图支持目标区间、圆环、分段构成，缺项显示未记录', () => {

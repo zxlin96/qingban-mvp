@@ -8,6 +8,8 @@
 // 三大营养素堆叠图，周报数据段含宏量日均与「营养观察」缺口汇总（为补剂建议提供依据）。
 // 图表数据只从 IndexedDB 读取，不注入系统提示词（避免破坏 KV Cache 前缀命中）。
 
+import { DIET_FIBER_PATH, readDietFiberHistory, summarizeDietFiber } from './diet-fiber.js';
+
 const STATS_CACHE_KEY = '.meta/daily-stats.json';
 const MANUAL_KEY = '.meta/metrics-manual.json';
 const MEAL_NAMES = ['早餐', '午餐', '晚餐', '加餐', '夜宵', '零食'];
@@ -20,6 +22,12 @@ export class StatsManager {
   }
 
   // ===== 解析器（纯函数，可单测）=====
+
+  static median(values) {
+    if (!values.length) return null;
+    const sorted = [...values].sort((a, b) => a - b);
+    return (sorted[Math.floor(sorted.length / 2)] + sorted[Math.ceil(sorted.length / 2) - 1]) / 2;
+  }
 
   // 解析 BODY_METRICS.md 的体重趋势表 → [{ date: 'YYYY-MM-DD', weight }]
   // 表格行格式: | 07-06 | 80.5 | -1.5 |（日期为 MM-DD，年份按今天推算：未来的归上一年）
@@ -100,11 +108,13 @@ export class StatsManager {
     const dietFiles = all.filter((f) => /^diet\/\d{4}-\d{2}-\d{2}\.md$/.test(f.path));
     const metricsFile = all.find((f) => f.path === 'BODY_METRICS.md');
     const manualFile = all.find((f) => f.path === MANUAL_KEY);
+    const fiberFile = all.find(f => f.path === DIET_FIBER_PATH);
     const signature = JSON.stringify({
-      v: 3,
+      v: 4,
       diet: dietFiles.map((f) => `${f.path}:${f.updatedAt}:${f.size}`).sort(),
       metrics: metricsFile ? metricsFile.updatedAt : '',
       manual: manualFile ? manualFile.updatedAt : '',
+      fiber: fiberFile ? `${fiberFile.updatedAt}:${fiberFile.size}` : '',
     });
 
     if (!force) {
@@ -112,10 +122,10 @@ export class StatsManager {
       if (cached && cached.signature === signature) return { weights: cached.weights, calories: cached.calories };
     }
 
-    const manual = await this._loadManual();
+    const [manual, fiberHistory] = await Promise.all([this._loadManual(), this._loadFiberHistory()]);
     const [weightResult, calorieResult] = await Promise.allSettled([
       this._readWeights(manual),
-      this._readCalories(dietFiles, manual)
+      this._readCalories(dietFiles, manual, fiberHistory)
     ]);
     const errors = {};
     if (weightResult.status === 'rejected') errors.weight = weightResult.reason;
@@ -134,26 +144,40 @@ export class StatsManager {
 
   async getCaloriesDay(date, { includeSources = false } = {}) {
     const path = `diet/${date}.md`;
-    const [md, manual] = await Promise.all([this.fm.readFile(path), this._loadManual()]);
+    const [md, manual, fiberHistory] = await Promise.all([this.fm.readFile(path), this._loadManual(), this._loadFiberHistory()]);
     const parsed = StatsManager.parseDietMd(md, { includeSummary: true });
     const structured = manual[date];
-    const daily = StatsManager.mergeCaloriesDay(parsed, structured);
+    const fiber = summarizeDietFiber(md, fiberHistory, date);
+    const daily = StatsManager.attachDietFiber(StatsManager.mergeCaloriesDay(parsed, structured), fiber);
     if (!includeSources || !daily) return daily;
     const sources = parsed ? [path] : [];
     const fields = [['total', 'total'], ...Object.entries(NUTRIENTS).map(([key, [, field]]) => [key, field])];
     if (fields.some(([key, field]) => parsed?.summary[key] == null && validMetric(structured?.[field]) !== null)
         || daily.meals.some(meal => !parsed?.meals.includes(meal))) sources.push(MANUAL_KEY);
-    return { ...daily, sources };
+    if (fiber?.legacy && !sources.includes(path)) sources.push(path);
+    if (fiber?.meals.length) sources.push(path, DIET_FIBER_PATH);
+    return { ...daily, sources: [...new Set(sources)] };
   }
 
-  async _readCalories(dietFiles, manual) {
+  static attachDietFiber(day, fiber) {
+    if (!fiber) return day;
+    return { ...(day ?? { total: null, meals: [], protein: null, carbs: null, fat: null }), fiber };
+  }
+
+  async _loadFiberHistory() {
+    try { return readDietFiberHistory(await this.fm.readFile(DIET_FIBER_PATH)); }
+    catch { return {}; }
+  }
+
+  async _readCalories(dietFiles, manual, fiberHistory) {
     const calories = [];
     const dates = new Set(Object.keys(manual).filter(date => /^\d{4}-\d{2}-\d{2}$/.test(date)));
     for (const f of dietFiles) {
       const date = f.path.slice(5, 15);
       dates.delete(date);
-      const parsed = StatsManager.parseDietMd(await this.fm.readFile(f.path), { includeSummary: true });
-      const merged = StatsManager.mergeCaloriesDay(parsed, manual[date]);
+      const md = await this.fm.readFile(f.path);
+      const parsed = StatsManager.parseDietMd(md, { includeSummary: true });
+      const merged = StatsManager.attachDietFiber(StatsManager.mergeCaloriesDay(parsed, manual[date]), summarizeDietFiber(md, fiberHistory, date));
       if (merged) calories.push({ date, ...merged });
     }
     for (const date of dates) {

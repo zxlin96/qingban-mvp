@@ -4,15 +4,21 @@
 import { budgetHistory, estimateTokens, fitText, historyBudget } from './context-budget.js';
 import { mergePreferences, PREFERENCES_PATH, validatePreference } from './daily-memory.js';
 import { moveDate } from './index-manager.js';
+import { loadFoodCatalog, lookupFood } from './food-catalog.js';
 
 const READ_ONLY_TOOLS = new Set([
   'read_file', 'search_files', 'get_habit_status', 'suggest_habit', 'get_exercise_status',
-  'exercise_guide', 'pet_status', 'cultivation_status',
+  'exercise_guide', 'pet_status', 'cultivation_status', 'lookup_food_nutrition',
 ]);
-const HEALTH_REVIEW_TOOLS = new Set(['read_file', 'search_files', 'get_exercise_status', 'ask_user']);
+const HEALTH_REVIEW_TOOLS = new Set(['read_file', 'search_files', 'get_exercise_status', 'ask_user', 'lookup_food_nutrition']);
 const NEEDS_FULL_FILE = /^(?:diet\/|rules\/|BODY_METRICS\.md$|PROFILE\.md$)/;
 const TOOL_PAGE_BUDGET = 1200;
 const TOOL_HISTORY_BUDGET = 4000;
+const fiberFoodFields = {
+  name: { type: 'string', description: '日志记录的食物名称' },
+  preparation: { type: 'string', enum: ['raw', 'cooked', 'prepared'], description: '生、熟、即食。未知时留空' },
+  grams: { type: 'number', description: '吃掉的可食重量（克）。无分量依据时留空' }
+};
 
 export class LLMService {
   constructor(fileManager, mockLLM, onDemandLoader) {
@@ -506,6 +512,20 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
       {
         type: 'function',
         function: {
+          name: 'lookup_food_nutrition',
+          description: '批量查离线食物库的膳食纤维。生熟分别匹配，有分量时返回换算值。歧义或缺项会返回候选或空值。',
+          parameters: {
+            type: 'object',
+            properties: {
+              items: { type: 'array', maxItems: 12, items: { type: 'object', properties: fiberFoodFields, required: ['name'] } }
+            },
+            required: ['items']
+          }
+        }
+      },
+      {
+        type: 'function',
+        function: {
           name: 'record_metrics',
           description: '记录当日结构化热量/宏量营养素与体重数据（趋势统计专用）。在把饮食记录写入 diet/YYYY-MM-DD.md 之后必须调用本工具双写结构化数据；单独称重时也可直接调用并只传 weight。同一餐重复调用会自动去重。',
           parameters: {
@@ -528,6 +548,31 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
                 }
               },
               total: { type: 'number', description: '当日总热量 kcal，可省略（省略时按餐次自动求和）' },
+              fiberMeals: {
+                type: 'array', description: '可选。饮食日志已写入后，提供已新增或更正餐次的逐项纤维依据。',
+                maxItems: 12,
+                items: {
+                  type: 'object',
+                  properties: {
+                    heading: { type: 'string', description: '日志餐次标题的原文，例：晚餐 19:10' },
+                    occurrence: { type: 'integer', minimum: 1, description: '当天有相同标题时，从 1 开始指定第几次' },
+                    items: {
+                      type: 'array', maxItems: 25,
+                      items: {
+                        type: 'object', required: ['name'],
+                        properties: {
+                          ...fiberFoodFields,
+                          label_fiber_g: { type: 'number', description: '原话中的纤维克数。标签按每100克列出时填写标注数值，并提供食用克数' },
+                          label_text: { type: 'string', description: '包含该纤维数值的原文，必须可在本轮文字或图片识别读数中找到' },
+                          estimated_min_g: { type: 'number', description: '查不到食材时可给 AI 粗估区间下限' },
+                          estimated_max_g: { type: 'number', description: '查不到食材时可给 AI 粗估区间上限' }
+                        }
+                      }
+                    }
+                  },
+                  required: ['heading', 'items']
+                }
+              },
               protein_g: { type: 'number', description: '当日蛋白质总量 g，可省略（省略时按餐次自动求和）' },
               carbs_g: { type: 'number', description: '当日碳水总量 g，可省略（省略时按餐次自动求和）' },
               fat_g: { type: 'number', description: '当日脂肪总量 g，可省略（省略时按餐次自动求和）' },
@@ -859,9 +904,16 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
           displayName = `add_habit("${args.name}")`;
           break;
 
+        case 'lookup_food_nutrition': {
+          const catalog = await loadFoodCatalog();
+          const items = Array.isArray(args.items) ? args.items.slice(0, 12) : [];
+          result = JSON.stringify(items.map(item => lookupFood(catalog, item ?? {})));
+          break;
+        }
+
         case 'record_metrics':
           if (this.onRecordMetrics) {
-            const metricsResult = await this.onRecordMetrics(args);
+            const metricsResult = await this.onRecordMetrics(args, context?.userText ?? '');
             result = JSON.stringify(metricsResult);
           } else {
             result = 'record_metrics 回调未注册';

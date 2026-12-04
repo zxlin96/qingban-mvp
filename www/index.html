@@ -800,6 +800,10 @@ try {
         <div class="health-cards" id="healthTimelineCards"></div>
         <button type="button" class="btn health-more" id="healthMore" data-health-action="more" hidden>加载更多</button>
       </section>
+      <details id="healthDietHistory" class="health-diet-history" hidden>
+        <summary><span>每日饮食记录</span><span id="healthDietHistoryCount"></span><svg class="ico" aria-hidden="true"><use href="#icon-chevron-down"/></svg></summary>
+        <div class="health-cards" id="healthDietHistoryCards"></div>
+      </details>
       <div class="health-status" id="healthFeedStatus" aria-live="polite"></div>
     </div>
     <div class="health-page-content" id="healthTrendPanel" role="tabpanel" aria-labelledby="healthTrendTab" hidden>
@@ -831,6 +835,11 @@ try {
         <div id="trendWeeklyBox" class="trend-weekly-box" style="display:none;"></div>
         <div class="settings-note">每周日跨天时自动生成，也可手动生成。</div>
       </div>
+      <details class="settings-group health-data-sources">
+        <summary>食物成分数据来源</summary>
+        <p>衛生福利部食品藥物管理署 · 食品營養成分資料集 · 2026-10-05。轻伴整理了纤维字段和常用别名。<a href="https://data.gov.tw/dataset/8543" target="_blank" rel="noopener noreferrer">原始数据集</a> · <a href="https://data.gov.tw/license" target="_blank" rel="noopener noreferrer">政府資料開放授權條款第 1 版</a></p>
+        <p>USDA FoodData Central · SR Legacy · 2018-04。<a href="https://fdc.nal.usda.gov/download-datasets/" target="_blank" rel="noopener noreferrer">原始数据集</a> · <a href="https://creativecommons.org/publicdomain/zero/1.0/" target="_blank" rel="noopener noreferrer">CC0 1.0</a></p>
+      </details>
     </div>
   </div>
 </section>

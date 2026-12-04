@@ -2327,17 +2327,26 @@ html, body {
   white-space: normal;
   overflow-wrap: anywhere;
 }
-.nutrition-progress-main {
+.nutrition-progress-main-ring {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(56px, 33%);
   align-items: center;
   gap: 8px;
 }
-.nutrition-progress-header { display: grid; gap: 2px; font-weight: 650; }
+.nutrition-progress-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  font-weight: 650;
+}
 .nutrition-progress-header time,
 .nutrition-progress-intake-label,
 .nutrition-progress-goal,
 .nutrition-progress-unit,
+.nutrition-progress-caption,
+.nutrition-progress-legend dt,
 .nutrition-progress-stats dt {
   color: var(--muted);
   font-size: var(--type-small);
@@ -2370,6 +2379,56 @@ html, body {
 @media (prefers-reduced-motion: no-preference) {
   .nutrition-progress-arc { animation: nutrition-progress-fill 380ms ease-out; }
   @keyframes nutrition-progress-fill { from { stroke-dasharray: 0 100; } }
+}
+.nutrition-progress-range,
+.nutrition-progress-composition {
+  display: flex;
+  height: 10px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--rule);
+}
+.nutrition-progress-range { position: relative; margin-top: 9px; }
+.nutrition-progress-range i { background: var(--accent); }
+.nutrition-progress-range b {
+  position: absolute;
+  inset-block: 0;
+  border: 1px dashed var(--accent3);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--accent3) 13%, transparent);
+}
+.nutrition-progress-nutrients {
+  display: grid;
+  gap: 6px;
+  margin-top: 11px;
+  padding-top: 9px;
+  border-top: 1px solid var(--rule);
+}
+.nutrition-progress-carbs { --nutrient-color: var(--accent); }
+.nutrition-progress-protein { --nutrient-color: var(--accent3); }
+.nutrition-progress-fat { --nutrient-color: var(--accent2); }
+.nutrition-progress-composition i { background: var(--nutrient-color); }
+.nutrition-progress-legend {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 65px), 1fr));
+  gap: 5px 9px;
+  margin: 0;
+}
+.nutrition-progress-legend dt::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-inline-end: 4px;
+  border-radius: 50%;
+  background: var(--nutrient-color);
+  vertical-align: .12em;
+}
+.nutrition-progress-legend dd {
+  margin: 1px 0 0;
+  font-size: var(--type-label);
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
 }
 .nutrition-progress-stats {
   display: grid;
@@ -3038,6 +3097,59 @@ html, body {
 .health-status { display: grid; gap: 8px; margin-top: 14px; color: var(--muted); font-size: var(--type-body); }
 .health-status > div { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .health-more { display: block; margin: 14px auto 0; }
+.health-diet-history { margin-top: 18px; }
+.health-diet-history > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--tap-size);
+  padding: 8px 12px;
+  border: 1px solid var(--rule);
+  border-radius: var(--card-radius);
+  background: var(--bg2);
+  font-size: var(--type-label);
+  cursor: pointer;
+  list-style: none;
+}
+.health-diet-history > summary::-webkit-details-marker { display: none; }
+#healthDietHistoryCount { margin-inline-start: auto; color: var(--muted); }
+.health-diet-history[open] > summary svg { transform: rotate(180deg); }
+.health-diet-history > .health-cards { margin-top: 10px; }
+.health-chart .health-food-frequency { margin-top: 8px; }
+.health-food-bar { position: relative; }
+.health-food-bar-label { position: absolute; inset-block-start: 2px; font-size: var(--type-small); color: var(--ink); }
+.health-food-bar i { opacity: .65; }
+.health-meter .health-estimated-range { background: repeating-linear-gradient(135deg, var(--accent) 0 2px, var(--tint-sage) 2px 5px); }
+.health-body-label { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 6px; }
+.health-body-label strong { font-size: calc(24px * var(--font-scale)); color: var(--ink); }
+.health-body-track { position: relative; height: 8px; margin: 15px 0 19px; border-radius: 8px; background: var(--rule); }
+.health-body-track i {
+  position: absolute;
+  top: 50%;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  background: var(--body-dot);
+}
+.health-body-track .body-current { z-index: 2; box-shadow: 0 0 0 2px var(--bg); }
+.body-current { --body-dot: var(--accent); }
+.body-previous { --body-dot: var(--accent3); }
+.body-baseline { --body-dot: var(--accent2); }
+.health-body-track .body-baseline { width: 3px; height: 20px; z-index: 3; }
+.health-body-legend::before {
+  content: '';
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-inline-end: 6px;
+  border-radius: 50%;
+  background: var(--body-dot);
+}
+.health-data-sources { color: var(--ink); font-size: var(--type-small); line-height: 1.6; }
+.health-data-sources summary { min-height: var(--tap-size); cursor: pointer; }
+.health-data-sources p { margin: 8px 0 0; }
+.health-data-sources a { color: var(--accent3); }
 .health-context-chip {
   width: fit-content;
   max-width: 100%;
