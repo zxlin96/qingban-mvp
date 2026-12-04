@@ -107,7 +107,7 @@ function bodyTrack({ label, unit, value, previous, baseline }) {
   const min = Math.min(...values.map(item => item.value));
   const max = Math.max(...values.map(item => item.value));
   const position = n => min === max ? 50 : 5 + (n - min) / (max - min) * 90;
-  const unitValue = n => healthNumber(n) + unit;
+  const unitValue = n => healthNumber(n) + (unit === 'kg' ? ' kg' : unit);
   return `<div class="health-body-label"><span>${label}</span><strong>${unitValue(value)}</strong></div>
     ${values.length > 1 ? `<div class="health-body-track" aria-hidden="true">
       ${values.map(item => `<i class="${item.className}" style="inset-inline-start:${position(item.value)}%"></i>`).join('')}

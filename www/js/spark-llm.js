@@ -4,6 +4,12 @@
 //  - 开发模式: 走后端代理 /api/chat (node server.js)
 // 与 MockLLM 接口一致,可直接替换。LLMService 的 Function Calling 循环无需改动。
 
+import { DietRecorder } from './diet-recorder.js';
+import { BODY_METRICS } from './body-metrics-schema.js';
+
+const bodyReportFields = Object.entries(BODY_METRICS).map(([key, { label, unit, aliases }]) =>
+  key + '=' + [label, ...(aliases ?? [])].join('/') + (unit ? '（' + unit + '）' : '')).join('、');
+
 export class SparkLLM {
   constructor() {
     this.callCount = 0;
@@ -361,7 +367,7 @@ export class SparkLLM {
   // + 可选轻量辅助上下文（用户附言/食物种类清单/当日对话，由调用方构建，context 参数传入）；
   // 返回识别文字后由调用方与用户文字合并为纯文本消息走主对话（文本模型、无图片重复编码）。
   // 失败抛错，由调用方回退为「原图+文字」直发。max_tokens 给 4096 余量（thinking 模式会消耗输出 token）。
-  static RECOGNIZE_HINT = '请识别图片内容。若为食物：按「1. 名称｜估算分量｜~热量kcal｜蛋白Xg/碳水Xg/脂肪Xg」格式逐样列出图中每个菜品/食物，一行一样、宁多勿漏（饮品、配菜、调料也算），最后给一行「合计｜~总热量kcal｜蛋白/碳水/脂肪」；拿不准的菜品写最接近的常见菜名并加（推测）标注，不要因为不确定而只给总数。若为体重秤/运动/其他：客观描述关键信息。只输出识别结果，不要给建议。';
+  static RECOGNIZE_HINT = `请识别图片内容。体脂报告或体重秤照片按每笔输出单行 [[body-report]] 后紧接 JSON。date 使用图上明确测量日期 YYYY-MM-DD，time 使用测量时间 HH:mm，不取状态栏。reportSource 仅图上写明阿福和沃莱时用 afu-welland，否则 report。报告明确展示品牌或型号时将原文写入 reportName。metrics 对象仅填写图上明确列出的数字，按单位换算，保留精度，无值省略，要按含义和单位区分体重百分比与质量。支持 ${bodyReportFields}。不从聊天推断，不自行补算，不把建议摄入当基础代谢。不输出代码围栏或额外描述。若为食物：按「1. 名称｜估算分量｜~热量kcal｜蛋白Xg/碳水Xg/脂肪Xg」格式逐样列出图中每个菜品/食物，一行一样、宁多勿漏（饮品、配菜、调料也算），最后给一行「合计｜~总热量kcal｜蛋白/碳水/脂肪」；拿不准的菜品写最接近的常见菜名并加（推测）标注，不要因为不确定而只给总数。若为运动或其他图，客观描述关键信息。只输出识别结果，不要给建议。`;
 
   // 组装图片识别辅助上下文（纯函数，可单测）。
   // 用户附言（随图发送的文字）放最前——用户点明的关注点对识别最关键；
@@ -385,8 +391,16 @@ export class SparkLLM {
     const imgs = (images || []).filter(Boolean);
     if (imgs.length === 0) return '';
 
-    const content = [{ type: 'text', text: SparkLLM.RECOGNIZE_HINT }];
-    for (const img of imgs) content.push({ type: 'image_url', image_url: { url: img } });
+    const imagesBySource = await Promise.all(imgs.map(url => DietRecorder.splitForRecognition(url)));
+    const segmented = imagesBySource.some(parts => parts.length > 1);
+    const content = [{ type: 'text', text: SparkLLM.RECOGNIZE_HINT + (segmented
+      ? ' 同一编号的长图分段有重叠，请合起来识别，每笔测量只输出一次。' : '') }];
+    for (const [imageIndex, parts] of imagesBySource.entries()) {
+      for (const [partIndex, url] of parts.entries()) {
+        if (segmented) content.push({ type: 'text', text: `图 ${imageIndex + 1} · ${partIndex + 1}/${parts.length}` });
+        content.push({ type: 'image_url', image_url: { url } });
+      }
+    }
     const sysMessages = context ? [{ role: 'system', content: context }] : [];
 
     if (this.apkMode && this.apiFormat === 'anthropic') {

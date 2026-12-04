@@ -87,7 +87,7 @@ test('补录使用历史热量区间，支持低于、处于和超出目标区�
   const [snapshot] = await loadNutritionProgress([write(pastPath)], fm, exercise(0, 0, 0), date);
   assert.deepEqual(snapshot.goal, { min: 1700, max: 1900 });
   const low = renderNutritionProgress([snapshot]);
-  assert.match(low, /目标 1,700–1,900 千卡/);
+  assert.match(low, /目标 .*1,700–1,900 千卡/);
   assert.match(low, /nutrition-progress-range/);
   assert.doesNotMatch(low, /nutrition-progress-ring|2,049/);
   assert.match(low, /距目标下限<\/dt><dd>55 /);

@@ -807,9 +807,30 @@ try {
       <div class="health-status" id="healthFeedStatus" aria-live="polite"></div>
     </div>
     <div class="health-page-content" id="healthTrendPanel" role="tabpanel" aria-labelledby="healthTrendTab" hidden>
+      <details id="healthCaloriePlan" class="settings-group health-calorie-plan">
+        <summary>每日热量目标</summary>
+        <p class="settings-note" id="healthCaloriePlanCurrent"></p>
+        <form id="healthCaloriePlanForm" class="body-report-form">
+          <label class="calorie-plan-enable"><input type="checkbox" name="enabled"> 自动估算摄入目标</label>
+          <div class="body-report-fields">
+            <label>日常活动量<select name="activity"><option value="">请选择</option></select></label>
+            <label>计划缺口（千卡/天）<input type="number" name="deficit" min="0" max="500" step="1" inputmode="numeric"></label>
+          </div>
+          <p class="settings-note">活动量包含平时锻炼。维持体重时可填写 0。</p>
+          <div class="body-report-actions"><span id="healthCaloriePlanStatus" role="status"></span><button type="submit" class="btn accent">保存目标设置</button></div>
+        </form>
+        <ul id="healthCaloriePlanBasis" hidden></ul>
+      </details>
       <div class="settings-group">
         <div class="settings-group-title metric-heading"><span class="icon-badge tone-blue"><svg class="ico" aria-hidden="true"><use href="#icon-scale"/></svg></span>体重（近 30 天）</div>
         <div id="trendWeightBox" class="trend-box"></div>
+      </div>
+      <div class="settings-group">
+        <div class="settings-group-title">身体指标记录</div>
+        <div id="trendBodyBox" class="trend-box">
+          <label id="trendBodyPicker" class="health-body-picker" hidden>选择称重记录<select id="trendBodyRecord"></select></label>
+          <div id="trendBodyReadings" aria-live="polite"></div>
+        </div>
       </div>
       <div class="settings-group">
         <div class="settings-group-title metric-heading"><span class="icon-badge tone-apricot"><svg class="ico" aria-hidden="true"><use href="#icon-bowl"/></svg></span>热量摄入（近 7 天）</div>

@@ -9,6 +9,7 @@
 // 图表数据只从 IndexedDB 读取，不注入系统提示词（避免破坏 KV Cache 前缀命中）。
 
 import { DIET_FIBER_PATH, readDietFiberHistory, summarizeDietFiber } from './diet-fiber.js';
+import { BODY_HISTORY_KEY, BODY_METRICS_KEY, bodyMetricValue, readBodyMeasurements } from './body-measurements.js';
 
 const STATS_CACHE_KEY = '.meta/daily-stats.json';
 const MANUAL_KEY = '.meta/metrics-manual.json';
@@ -109,12 +110,14 @@ export class StatsManager {
     const metricsFile = all.find((f) => f.path === 'BODY_METRICS.md');
     const manualFile = all.find((f) => f.path === MANUAL_KEY);
     const fiberFile = all.find(f => f.path === DIET_FIBER_PATH);
+    const bodyFile = all.find(f => f.path === BODY_HISTORY_KEY);
     const signature = JSON.stringify({
-      v: 4,
+      v: 6,
       diet: dietFiles.map((f) => `${f.path}:${f.updatedAt}:${f.size}`).sort(),
       metrics: metricsFile ? metricsFile.updatedAt : '',
       manual: manualFile ? manualFile.updatedAt : '',
       fiber: fiberFile ? `${fiberFile.updatedAt}:${fiberFile.size}` : '',
+      body: bodyFile ? `${bodyFile.updatedAt}:${bodyFile.size}` : '',
     });
 
     if (!force) {
@@ -188,16 +191,34 @@ export class StatsManager {
   }
 
   async _readWeights(manual) {
-    const weights = StatsManager.parseBodyMetrics(await this.fm.readFile('BODY_METRICS.md'), this._today())
-      .map(row => ({ ...row, source: 'BODY_METRICS.md' }));
-    const dates = new Set(weights.map(row => row.date));
-    // 双写体重：BODY_METRICS 表缺失的日期用 record_metrics 提交的体重补齐
-    for (const [date, day] of Object.entries(manual)) {
-      if (Number.isFinite(day?.weight) && day.weight > 0 && /^\d{4}-\d{2}-\d{2}$/.test(date) && !dates.has(date)) {
-        weights.push({ date, weight: day.weight, source: MANUAL_KEY });
+    const [md, raw] = await Promise.all([this.fm.readFile(BODY_METRICS_KEY), this.fm.readFile(BODY_HISTORY_KEY).catch(() => null)]);
+    let measurements = [];
+    try { measurements = readBodyMeasurements(raw, md); } catch { /* 保留 Markdown 统计 */ }
+    return StatsManager.mergeWeights(md, measurements, manual, this._today());
+  }
+
+  static mergeWeights(md, measurements, manual, today) {
+    const byDate = new Map(StatsManager.parseBodyMetrics(md, today).map(row => [row.date, { ...row, source: BODY_METRICS_KEY }]));
+    const latest = new Map();
+    for (const row of measurements) {
+      if (bodyMetricValue(row, 'weightKg') === null) continue;
+      const existing = latest.get(row.date);
+      if (!existing || (row.measuredAt || '') >= (existing.measuredAt || '')) latest.set(row.date, row);
+    }
+    for (const row of latest.values()) {
+      const weight = bodyMetricValue(row, 'weightKg');
+      const existing = byDate.get(row.date);
+      if (row.source === 'report' || !existing || (row.report && Math.abs(existing.weight - weight) <= 0.1)) {
+        byDate.set(row.date, { date: row.date, weight, source: BODY_HISTORY_KEY });
       }
     }
-    return weights.sort((a, b) => a.date.localeCompare(b.date));
+    // 双写体重：BODY_METRICS 表缺失的日期用 record_metrics 提交的体重补齐
+    for (const [date, day] of Object.entries(manual)) {
+      if (Number.isFinite(day?.weight) && day.weight > 0 && /^\d{4}-\d{2}-\d{2}$/.test(date) && !byDate.has(date)) {
+        byDate.set(date, { date, weight: day.weight, source: MANUAL_KEY });
+      }
+    }
+    return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
   }
 
   // ===== record_metrics 结构化双写（v2，v3 加宏量营养素）=====

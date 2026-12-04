@@ -5,12 +5,14 @@ import { budgetHistory, estimateTokens, fitText, historyBudget } from './context
 import { mergePreferences, PREFERENCES_PATH, validatePreference } from './daily-memory.js';
 import { moveDate } from './index-manager.js';
 import { loadFoodCatalog, lookupFood } from './food-catalog.js';
+import { bodyAnalysisContext } from './body-measurements.js';
+import { BODY_METRICS } from './body-metrics-schema.js';
 
 const READ_ONLY_TOOLS = new Set([
   'read_file', 'search_files', 'get_habit_status', 'suggest_habit', 'get_exercise_status',
-  'exercise_guide', 'pet_status', 'cultivation_status', 'lookup_food_nutrition',
+  'exercise_guide', 'pet_status', 'cultivation_status', 'lookup_food_nutrition', 'read_body_measurements',
 ]);
-const HEALTH_REVIEW_TOOLS = new Set(['read_file', 'search_files', 'get_exercise_status', 'ask_user', 'lookup_food_nutrition']);
+const HEALTH_REVIEW_TOOLS = new Set(['read_file', 'search_files', 'get_exercise_status', 'ask_user', 'lookup_food_nutrition', 'read_body_measurements']);
 const NEEDS_FULL_FILE = /^(?:diet\/|rules\/|BODY_METRICS\.md$|PROFILE\.md$)/;
 const TOOL_PAGE_BUDGET = 1200;
 const TOOL_HISTORY_BUDGET = 4000;
@@ -526,6 +528,21 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
       {
         type: 'function',
         function: {
+          name: 'read_body_measurements',
+          description: '查询指定日期范围内最近三次称重的身体指标、来源和可比读数。查询具体指标时请传对应键。',
+          parameters: {
+            type: 'object',
+            properties: {
+              start_date: { type: 'string', description: '开始记账日 YYYY-MM-DD，默认查询截至结束日的近 30 天' },
+              end_date: { type: 'string', description: '结束记账日 YYYY-MM-DD，默认今天' },
+              metric: { type: 'string', enum: Object.keys(BODY_METRICS), description: Object.entries(BODY_METRICS).map(([key, value]) => key + '＝' + value.label).join('、') }
+            }
+          }
+        }
+      },
+      {
+        type: 'function',
+        function: {
           name: 'record_metrics',
           description: '记录当日结构化热量/宏量营养素与体重数据（趋势统计专用）。在把饮食记录写入 diet/YYYY-MM-DD.md 之后必须调用本工具双写结构化数据；单独称重时也可直接调用并只传 weight。同一餐重复调用会自动去重。',
           parameters: {
@@ -908,6 +925,18 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
           const catalog = await loadFoodCatalog();
           const items = Array.isArray(args.items) ? args.items.slice(0, 12) : [];
           result = JSON.stringify(items.map(item => lookupFood(catalog, item ?? {})));
+          break;
+        }
+
+        case 'read_body_measurements': {
+          const end = args.end_date || context?.currentDate || new Date().toLocaleDateString('sv-SE');
+          const start = args.start_date || moveDate(end, -29);
+          if (!moveDate(start, 0) || !moveDate(end, 0) || start > end || (args.metric && !Object.hasOwn(BODY_METRICS, args.metric))) {
+            result = 'Error: 日期范围或身体指标键无效';
+            break;
+          }
+          result = await bodyAnalysisContext(this.fm, start, end, args.metric) || '这段日期内没有该指标的有效读数';
+          displayName = `read_body_measurements(${start}, ${end})`;
           break;
         }
 

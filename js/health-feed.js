@@ -1,8 +1,9 @@
 import { StatsManager } from './stats-manager.js';
 import { ExerciseManager } from './exercise-manager.js';
-import { goalsForDate, readNutritionGoals, readNutritionGoalHistory, NUTRITION_GOAL_HISTORY_PATH } from './nutrition-goals.js';
+import { calorieBasisForDate, calorieBasisLines, goalsForDate, loadNutritionGoalState, NUTRITION_GOAL_HISTORY_PATH } from './nutrition-goals.js';
 import { loadDietInsight, loadWeeklyDietInsights, weekStart } from './diet-insights.js';
-import { BODY_HISTORY_KEY, BODY_METRICS_KEY, hasComposition, readBodyMeasurements, summarizeBodyMeasurement } from './body-measurements.js';
+import { BODY_HISTORY_KEY, BODY_METRICS_KEY, bodyMetricSourceLabel, bodyReadingLines, hasComposition, readBodyMeasurements, summarizeBodyMeasurement } from './body-measurements.js';
+import { BODY_METRICS, bodyMetricText } from './body-metrics-schema.js';
 
 export const HEALTH_METRICS = {
   total: { label: '热量', unit: '千卡' },
@@ -43,20 +44,20 @@ function weightCard(date, weights) {
   const hasTrend = trend !== null && Math.abs(trend) >= 0.5 - 1e-8;
   const hasRecent = recent !== null && Math.abs(recent) >= 0.3 - 1e-8;
   const recentTitle = hasRecent ? `最近一笔${recent > 0 ? '上升' : '回落'}了 ${healthNumber(Math.abs(recent))} 公斤` : '';
-  const fallback = delta === null ? `最近一次称重 ${healthNumber(last.weight)} 公斤` : Math.abs(delta) < 0.5
+  const fallback = delta === null ? `最近一次称重 ${last.weight} 公斤` : Math.abs(delta) < 0.5
     ? '这次体重接近近期水平'
     : `比近期水平${delta > 0 ? '高' : '低'} ${healthNumber(Math.abs(delta))} 公斤`;
   const title = hasTrend ? `近 30 天后半段体重较${trend > 0 ? '高' : '低'}${recentTitle ? '，' + recentTitle : ''}` : recentTitle || fallback;
   const details = [`近 30 天有 ${points.length} 天称重。`];
   if (hasTrend) details.push(`前半段中位数 ${healthNumber(earlierMedian)} 公斤，后半段 ${healthNumber(laterMedian)} 公斤。`);
-  if (hasRecent) details.push(`${preceding.date.slice(5)}称重 ${healthNumber(preceding.weight)} 公斤，最近一笔为 ${healthNumber(last.weight)} 公斤。`);
+  if (hasRecent) details.push(`${preceding.date.slice(5)}称重 ${preceding.weight} 公斤，最近一笔为 ${last.weight} 公斤。`);
   else if (baseline !== null) details.push(`此前 28 天的个人中位数为 ${healthNumber(baseline)} 公斤。`);
   return datedCard('weight', 'weight', date, {
     title,
     description: details.join(''),
     question: `帮我解读 ${date} 的体重和近期走势。`,
     chart: { type: points.length === 1 ? 'value' : points.length === 2 ? 'points' : 'line', points, baseline },
-    evidence: points.map(row => `${row.date} · ${healthNumber(row.weight)} 公斤`),
+    evidence: points.map(row => `${row.date} · ${row.weight} 公斤`),
     facts: {
       date, weightKg: last.weight, baselineKg: baseline, baselineDays: samples.length,
       baselineRange: [shift(date, -28), shift(date, -1)], measuredDays: points.length,
@@ -73,6 +74,7 @@ const amountRange = ({ min, max }) => min === max ? healthNumber(min) : `${healt
 
 function dietCard(date, day, today, goals, goalHistory = []) {
   const activeGoals = goalsForDate(date, today, goals, goalHistory);
+  const calorieBasis = activeGoals.total ? calorieBasisForDate(date, goalHistory) : null;
   const fiber = day?.fiber;
   const metrics = Object.entries(HEALTH_METRICS).map(([key, { label, unit }]) => ({
     key, label, unit, value: measured(day?.[key]) ? day[key] : null, goal: activeGoals[key]
@@ -107,42 +109,45 @@ function dietCard(date, day, today, goals, goalHistory = []) {
     chart: { type, metrics },
     evidence: [
       ...meals,
+      ...calorieBasisLines(calorieBasis),
       ...metrics.map(({ label, unit, value, range }) => `${label} · ${range ? '约 ' + amountRange(range) + ' ' + unit : value === null ? '未记录' : '约 ' + healthNumber(value) + ' ' + unit}`),
       ...(fiber?.meals ?? []).flatMap(meal => meal.items.map(item =>
         `${meal.heading} · ${item.name} · ${amountRange(item)} 克 · ${fiberSources[item.source] ?? item.source}${item.sample ? '（' + item.sample + '，' + item.version + '，每100克 ' + item.per100 + '克，记录分量 ' + item.grams + '克）' : item.basis ? '（' + item.basis + '）' : ''}`))
     ],
     facts: { date, mealCount: meals.length, meals: meals.slice(0, 6).map(meal => meal.slice(0, 40)),
       estimatedIntake: Object.fromEntries(metrics.map(row => [row.key, row.value])), goals: activeGoals,
+      ...(calorieBasis && { calorieGoalBasis: calorieBasis }),
       fiber: fiber ? { min: fiber.min, max: fiber.max, complete: fiber.complete, rough: Boolean(fiber.rough),
         totalMeals: fiber.totalMeals, coveredMeals: fiber.meals.filter(meal => meal.complete).length } : null },
     paths: [...(day.sources ?? [`diet/${date}.md`]), ...(Object.keys(activeGoals).length
-      ? [date === today ? BODY_METRICS_KEY : NUTRITION_GOAL_HISTORY_PATH] : [])]
+      ? [date === today && !calorieBasis ? BODY_METRICS_KEY : NUTRITION_GOAL_HISTORY_PATH] : [])]
   });
 }
 
 function bodyCard(rows, current) {
   const summary = summarizeBodyMeasurement(rows, current);
   if (!summary) return null;
-  const { metric, value, previous, baseline, baselineDays, otherReadings } = summary;
-  const label = metric === 'visceral' ? '内脏脂肪指数' : '体脂率';
-  const unit = metric === 'visceral' ? '级' : '%';
+  const { metric, value, source, previous, baseline, baselineDays, otherReadings } = summary;
+  const { label, unit } = BODY_METRICS[metric];
   const delta = previous ? value - previous.value : null;
-  const render = reading => healthNumber(reading) + unit;
-  const title = delta ? `同秤${label}${delta > 0 ? '上升' : '下降'} ${healthNumber(Math.abs(delta))}${metric === 'visceral' ? '级' : ' 个百分点'}`
+  const render = reading => bodyMetricText(metric, healthNumber(reading));
+  const change = unit === '%' ? `${healthNumber(Math.abs(delta))} 个百分点` : render(Math.abs(delta));
+  const title = Math.abs(delta) >= 0.1 - 1e-8 ? `同秤${label}${delta > 0 ? '上升' : '下降'} ${change}`
     : `${label}记录 ${render(value)}`;
   return datedCard('body', 'weight', current.date, {
     title,
     description: [previous ? `本次 ${render(value)}，同秤上次 ${render(previous.value)}。` : `记录日期为 ${current.date}。`,
       baseline !== null && `前 28 天有 ${baselineDays} 天可比记录，中位数 ${render(baseline)}。`].filter(Boolean).join(''),
     chart: { type: 'bodyTrack', label, unit, value, previous: previous?.value, baseline },
-    evidence: [`${current.date} · 本次 ${render(value)}`,
+    evidence: [`${current.date} · 本次 ${render(value)} · ${bodyMetricSourceLabel(current, metric, source)}`,
       ...(previous ? [`${previous.date} · 同秤上次 ${render(previous.value)}`] : []),
       ...(baseline !== null ? [`同秤个人基线 ${render(baseline)} · ${baselineDays} 天`] : []),
-      ...otherReadings.map(item => `${item.date} · ${render(item.value)} · 设备或算法口径不同或未记录`)],
+      ...otherReadings.map(item => `${item.date} · ${render(item.value)} · 设备或算法口径不同或未记录`),
+      ...bodyReadingLines(current)],
     question: `帮我解读 ${current.date} 的${label}，先核对哪些读数能比较。`,
     reference: { measurementId: current.id },
-    facts: { date: current.date, metric, unit, value, previous, baseline, baselineDays },
-    paths: [current.measuredAt ? BODY_HISTORY_KEY : BODY_METRICS_KEY]
+    facts: { date: current.date, metric, unit, value, previous, baseline, baselineDays, recordedReadings: bodyReadingLines(current) },
+    paths: [current.source === 'legacy' ? BODY_METRICS_KEY : BODY_HISTORY_KEY]
   });
 }
 
@@ -278,25 +283,23 @@ export function buildHealthFeed({ today, weights = [], calories = [], goals = {}
 }
 
 export async function loadHealthData(stats, exercise, fm, today, { includeDietInsight = true } = {}) {
-  const [daily, workout, metrics, insights, goalsFile, bodyFile] = await Promise.allSettled([
+  const [daily, workout, metrics, insights, goalState, bodyFile] = await Promise.allSettled([
     stats.getDailyStats(false, { partial: true }),
     exercise.getRecentRecords(60, today),
     fm.readFile(BODY_METRICS_KEY),
     includeDietInsight ? loadWeeklyDietInsights(fm, today) : null,
-    includeDietInsight ? fm.readFile(NUTRITION_GOAL_HISTORY_PATH).then(readNutritionGoalHistory) : null,
-    includeDietInsight ? fm.readFile(BODY_HISTORY_KEY) : null
+    loadNutritionGoalState(fm, today),
+    fm.readFile(BODY_HISTORY_KEY)
   ]);
   const errors = { ...daily.value?.errors };
   if (daily.status === 'rejected') errors.weight = errors.diet = daily.reason;
   if (workout.status === 'rejected') errors.training = workout.reason;
   let bodyMeasurements = [];
-  if (includeDietInsight) {
-    try { bodyMeasurements = readBodyMeasurements(bodyFile.value, metrics.value); }
-    catch (error) { console.warn('[健康] 体成分记录读取失败', error); }
-  }
+  try { bodyMeasurements = readBodyMeasurements(bodyFile.value, metrics.value); }
+  catch (error) { console.warn('[健康] 体成分记录读取失败', error); }
   return {
     today, weights: daily.value?.weights ?? [], calories: daily.value?.calories ?? [],
-    goals: readNutritionGoals(metrics.value), goalHistory: goalsFile.value ?? [], exercises: workout.value ?? [],
+    goals: goalState.value?.goals ?? {}, goalHistory: goalState.value?.history ?? [], caloriePlan: goalState.value?.plan ?? {}, exercises: workout.value ?? [],
     weeklyDietInsights: insights.value ?? [], bodyMeasurements, errors
   };
 }
@@ -312,11 +315,10 @@ export async function resolveHealthReference(ref, { stats, exercise, fm, today }
     return weightCard(ref.date, weights);
   }
   if (ref.kind === 'diet') {
-    const [day, metrics, history] = await Promise.all([
-      stats.getCaloriesDay(ref.date, { includeSources: true }), fm.readFile(BODY_METRICS_KEY).catch(() => null),
-      fm.readFile(NUTRITION_GOAL_HISTORY_PATH).then(readNutritionGoalHistory).catch(() => [])
+    const [day, state] = await Promise.all([
+      stats.getCaloriesDay(ref.date, { includeSources: true }), loadNutritionGoalState(fm, today)
     ]);
-    return dietCard(ref.date, day, today, readNutritionGoals(metrics), history);
+    return dietCard(ref.date, day, today, state.goals, state.history);
   }
   if (ref.kind === 'diet-variety') {
     if (ref.weekStart) {

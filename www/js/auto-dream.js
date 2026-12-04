@@ -2,6 +2,10 @@
 // Auto Dream 模块 — 记忆压缩与洞察生成
 // Claude Code 四大核心机制之一：后台自动整理记忆、生成周报/月报、识别模式
 
+import { NUTRITION_GOAL_HISTORY_PATH, readNutritionGoalHistory, weeklyCalorieTargets } from './nutrition-goals.js';
+import { StatsManager } from './stats-manager.js';
+import { bodyAnalysisContext } from './body-measurements.js';
+
 export class AutoDream {
   constructor(fileManager, mockLLM, onDemandLoader) {
     this.fm = fileManager;
@@ -68,12 +72,12 @@ export class AutoDream {
     const startDateStr = startDate.toISOString().substring(0, 10);
     const endDateStr = endDate.toISOString().substring(0, 10);
 
-    // 收集本周饮食记录
-    const dietData = await this._collectDietData(startDateStr, endDateStr);
-    // 收集本周对话摘要
-    const chatData = await this._collectChatData(startDateStr, endDateStr);
+    const [dietData, chatData, body] = await Promise.all([
+      this._collectDietData(startDateStr, endDateStr), this._collectChatData(startDateStr, endDateStr),
+      bodyAnalysisContext(this.fm, startDateStr, endDateStr)
+    ]);
 
-    if (dietData.length === 0 && chatData.length === 0) {
+    if (!dietData.length && !chatData.length && !body) {
       return { path: null, message: '本周无数据，跳过周报生成' };
     }
 
@@ -86,9 +90,10 @@ export class AutoDream {
     const reportPath = `insights/${year}-W${String(weekNum).padStart(2, '0')}.md`;
 
     // 生成周报内容
-    const reportContent = this._buildWeeklyReport(
-      startDateStr, endDateStr, dietData, chatData, analysis
-    );
+    const history = await this.fm.readFile(NUTRITION_GOAL_HISTORY_PATH).then(readNutritionGoalHistory).catch(() => []);
+    const targets = weeklyCalorieTargets(dietData.map(day => ({ date: day.date,
+      total: StatsManager.parseDietMd(day.content)?.total ?? Number(/total_calories:\s*~?(\d+)/.exec(day.content)?.[1]) })), null, {}, history);
+    const reportContent = this._buildWeeklyReport(startDateStr, endDateStr, dietData, chatData, analysis, targets, body);
 
     await this.fm.writeFile(reportPath, reportContent);
 
@@ -507,7 +512,7 @@ export class AutoDream {
   }
 
   // 构建周报
-  _buildWeeklyReport(startDate, endDate, dietData, chatData, analysis) {
+  _buildWeeklyReport(startDate, endDate, dietData, chatData, analysis, targets, body) {
     const days = Math.ceil((new Date(endDate) - new Date(startDate)) / (1000 * 60 * 60 * 24)) + 1;
 
     let report = `---
@@ -556,15 +561,8 @@ generated: ${new Date().toISOString()}
       }
     }
 
-    report += `\n## AI 建议\n`;
-    const targetCal = 1800;
-    if (analysis.avgCalories > targetCal * 1.1) {
-      report += `- ⚠️ 日均热量 ${analysis.avgCalories} kcal 超出目标 ${targetCal} kcal，建议减少高油食物\n`;
-    } else if (analysis.avgCalories < targetCal * 0.7 && analysis.avgCalories > 0) {
-      report += `- ⚠️ 日均热量 ${analysis.avgCalories} kcal 低于目标 ${targetCal} kcal，注意保证基础代谢\n`;
-    } else {
-      report += `- ✅ 热量控制良好，接近目标 ${targetCal} kcal\n`;
-    }
+    if (body) report += `\n## 身体指标记录\n${body}\n`;
+    report += `\n## 当日热量目标与记录\n${targets}\n\n## AI 建议\n`;
 
     if (analysis.mealsByType['加餐'] > analysis.mealsByType['早餐']) {
       report += `- 📌 加餐次数较多，建议规律三餐\n`;

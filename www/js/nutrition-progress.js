@@ -1,6 +1,6 @@
 // 饮食进度来源于本轮实际保存的记录，卡片随对话保存当时的数值。
 import { StatsManager } from './stats-manager.js';
-import { goalsForDate, NUTRITION_GOAL_HISTORY_PATH, readNutritionGoals, readNutritionGoalHistory } from './nutrition-goals.js';
+import { calorieBasisForDate, calorieBasisLines, goalsForDate, loadNutritionGoalState } from './nutrition-goals.js';
 export { readNutritionGoals } from './nutrition-goals.js';
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -47,10 +47,7 @@ export async function loadNutritionProgress(toolCalls, fm, exerciseManager, toda
   const updates = findNutritionUpdates(toolCalls);
   if (!updates.size) return [];
   const stats = new StatsManager(fm);
-  const [profileGoals, history] = await Promise.all([
-    fm.readFile('BODY_METRICS.md').then(readNutritionGoals).catch(() => ({})),
-    fm.readFile(NUTRITION_GOAL_HISTORY_PATH).then(readNutritionGoalHistory).catch(() => [])
-  ]);
+  const { goals, history } = await loadNutritionGoalState(fm, today);
   const snapshots = await Promise.all([...updates].map(async ([date, recordedTotal]) => {
     const [dayStats, day] = await Promise.all([
       stats.getCaloriesDay(date).catch(() => null),
@@ -58,14 +55,15 @@ export async function loadNutritionProgress(toolCalls, fm, exerciseManager, toda
     ]);
     const intake = dayStats?.total ?? recordedTotal;
     if (!validAmount(intake)) return null;
-    const target = goalsForDate(date, today, profileGoals, history).total;
+    const target = goalsForDate(date, today, goals, history).total;
     const goal = target && target.min === target.max ? target.min : target ?? null;
+    const basis = target && calorieBasisForDate(date, history);
     const exercise = day && (day.count === 0 || day.estimatedCount > 0) && validAmount(day.totalKcal)
       ? day.totalKcal
       : null;
     const nutrients = Object.fromEntries(Object.keys(macros).filter(key => validAmount(dayStats?.[key]))
       .map(key => [key, dayStats[key]]));
-    return { date, intake, goal, exercise, ...(Object.keys(nutrients).length && { nutrients }) };
+    return { date, intake, goal, exercise, ...(basis && { basis }), ...(Object.keys(nutrients).length && { nutrients }) };
   }));
   return snapshots.filter(Boolean);
 }
@@ -99,6 +97,7 @@ export function renderNutritionProgress(snapshots) {
   return snapshots.map(snapshot => {
     if (!snapshot || typeof snapshot.date !== 'string' || !DATE.test(snapshot.date) || !validAmount(snapshot.intake)) return '';
     const { date, intake, goal, exercise, nutrients } = snapshot;
+    const basis = calorieBasisLines(snapshot.basis);
     const fixed = validAmount(goal) && goal > 0;
     const range = validAmount(goal?.min) && goal.min > 0 && validAmount(goal.max) && goal.max > goal.min;
     const min = fixed ? goal : range ? goal.min : null;
@@ -119,13 +118,14 @@ export function renderNutritionProgress(snapshots) {
         <div class="nutrition-progress-summary">
           <div class="nutrition-progress-intake-label">已记录摄入</div>
           <div class="nutrition-progress-intake">${calories(intake)}</div>
-          <div class="nutrition-progress-goal">${targetText ? `目标 ${targetText} 千卡` : '未设热量目标'}</div>
+          <div class="nutrition-progress-goal">${targetText ? `${basis.length ? '估算目标' : '目标'} <span class="nutrition-progress-target-value">${targetText} 千卡</span>` : '未设热量目标 · <button type="button" class="calorie-plan-link" data-open-calorie-plan>设置</button>'}</div>
         </div>
         ${fixed ? renderCalorieRing(intake, goal) : ''}
       </div>
       ${range ? renderCalorieRange(intake, goal) : ''}
       ${renderNutrients(nutrients)}
       ${difference || exerciseStat ? `<dl class="nutrition-progress-stats">${difference}${exerciseStat}</dl>` : ''}
+      ${basis.length ? `<details class="nutrition-progress-basis"><summary>查看热量目标依据</summary><ul>${basis.map(line => `<li>${line}</li>`).join('')}</ul></details>` : ''}
     </section>`;
   }).join('');
 }

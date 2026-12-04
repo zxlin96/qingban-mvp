@@ -1,6 +1,6 @@
 {
   "name": "qingban-mvp",
-  "version": "3.37.1",
+  "version": "3.39.0",
   "type": "module",
   "private": true,
   "scripts": {

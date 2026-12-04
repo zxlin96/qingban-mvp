@@ -3,7 +3,7 @@
 
 // ===== 版本号 =====
 // 每次发布修改版本号，App 启动时显示在顶栏，点击可查看 CHANGELOG
-const APP_VERSION = '3.37.1';
+const APP_VERSION = '3.39.0';
 const APP_VERSION_DATE = '2026-12-04';
 // 暴露版本到全局：启动诊断横幅据此判断新包是否真的加载到了最新代码
 window.__qbVersion = APP_VERSION;
@@ -15,6 +15,21 @@ const DRAFT_KEY = '.meta/daily-draft.json';
 const THEME_UPGRADE_KEY = 'qingban-theme-upgrade-335';
 
 const CHANGELOG = [
+  {
+    ver: '3.39.0', date: '2026-12-04',
+    items: [
+      '体脂报告和蓝牙称重共用带版本的身体指标记录，保留单位、来源和可用读数',
+      '详细趋势可查看每次称重的指标，聊天与周报可查询历史，并按设备和算法判断可比性'
+    ]
+  },
+  {
+    ver: '3.38.0', date: '2026-12-04',
+    items: [
+      '聊天可确认体脂报告截图，保留精确体重、基础代谢与来源，并合并匹配的蓝牙称重',
+      '可开启自动热量目标，使用体脂报告或档案估算，结合日常活动与计划缺口定期复核',
+      '聊天、健康动态和周报共享按记账日生效的热量目标，饮食卡可查看计算依据'
+    ]
+  },
   {
     ver: '3.37.1', date: '2026-12-04',
     items: [
@@ -780,9 +795,10 @@ import { HabitManager } from './habit-manager.js';
 import { mdToHtml, escapeHtml } from './md-render.js';
 import { CHAT_TABLE, renderChatTable } from './chat-table.js';
 import { loadNutritionProgress, renderNutritionProgress } from './nutrition-progress.js';
-import { NUTRITION_GOAL_HISTORY_PATH, saveNutritionGoalSnapshot } from './nutrition-goals.js';
+import { CALORIE_ACTIVITY, CALORIE_PLAN_PATH, calorieBasisForDate, calorieBasisLines, loadNutritionGoalState, NUTRITION_GOAL_HISTORY_PATH, saveCaloriePlan, saveNutritionGoalSnapshot, weeklyCalorieTargets } from './nutrition-goals.js';
 import { DIET_FIBER_PATH, recordDietFiber } from './diet-fiber.js';
-import { BODY_HISTORY_KEY, BODY_METRICS_KEY } from './body-measurements.js';
+import { BODY_HISTORY_KEY, BODY_METRICS_KEY, bodyAnalysisContext, bodyMetricValue, bodyReadingLines, bodyReadingRows, bodyReportSource, estimateRestingCalories, parseBodyReportRecognition, saveBodyReport } from './body-measurements.js';
+import { BODY_METRICS } from './body-metrics-schema.js';
 import { buildHealthFeed, HEALTH_CATEGORIES, healthReference, loadHealthData, resolveHealthReference } from './health-feed.js';
 import { chartWithReadout, renderHealthCard, renderHealthStatus, selectChartReading } from './health-view.js';
 import { IndexManager } from './index-manager.js';
@@ -3017,6 +3033,62 @@ ${habits}
     return SparkLLM.buildRecognitionContext(parts);
   }
 
+  _confirmBodyReport(report) {
+    const card = document.createElement('form');
+    card.className = 'body-report-form';
+    card.setAttribute('aria-label', '确认体脂记录');
+    card.innerHTML = `<div class="body-report-title">确认体脂记录</div><p class="settings-note"></p>
+      <div class="body-report-fields">
+        <label>测量日期<input name="date" type="date" required></label>
+        <label>测量时间<input name="time" type="time"></label>
+        <label>体重（kg）<input name="weight" type="number" min="0.01" max="500" step="any" inputmode="decimal" required></label>
+        <label>基础代谢（千卡/天）<input name="bmr" type="number" min="500" max="4500" step="any" inputmode="decimal" placeholder="可留空"></label>
+        <label>报告来源<input name="reportName" type="text" maxlength="48" placeholder="品牌或型号，可留空"></label>
+      </div><details class="body-report-extra"><summary>其他身体指标</summary><div class="body-report-fields"></div></details>
+      <p class="body-report-status" role="status"></p>
+      <div class="body-report-actions"><button type="button" class="btn" data-skip>跳过</button>
+      <button type="submit" class="btn accent">确认记录</button></div>`;
+    card.querySelector('.settings-note').textContent = '请确认是你的记录';
+    const { date, time, weight, bmr } = card.elements;
+    date.value = report.date;
+    time.value = report.time;
+    weight.value = report.weightKg;
+    bmr.value = report.bmrKcal ?? '';
+    card.elements.reportName.value = report.reportName ?? (report.reportSource === 'afu-welland' ? '阿福 · 沃莱体脂报告' : '');
+    const extra = card.querySelector('.body-report-extra');
+    const fieldEntries = Object.entries(BODY_METRICS).filter(([key]) => key !== 'weightKg' && key !== 'bmrKcal');
+    const picked = fieldEntries.filter(([key]) => report.metrics?.[key] != null).length;
+    extra.querySelector('summary').textContent = picked ? `其他身体指标 · 已识别 ${picked} 项` : '补充身体指标';
+    extra.querySelector('.body-report-fields').innerHTML = fieldEntries.map(([key, metric]) =>
+      `<label>${metric.label}${metric.unit ? '（' + metric.unit + '）' : ''}<input name="${key}" type="number" min="${metric.min ?? 0}" max="${metric.max}" step="any" inputmode="decimal" placeholder="可留空"></label>`).join('');
+    for (const [key] of fieldEntries) card.elements[key].value = report.metrics?.[key] ?? '';
+    const bubble = this._createStreamingMessage();
+    bubble.classList.remove('streaming');
+    bubble.appendChild(card);
+    this._scrollToBottom();
+    return new Promise(resolve => {
+      const skip = card.querySelector('[data-skip]');
+      const submit = card.querySelector('[type="submit"]');
+      skip.addEventListener('click', () => { bubble.remove(); resolve(null); }, { once: true });
+      card.addEventListener('submit', async event => {
+        event.preventDefault();
+        submit.disabled = skip.disabled = true;
+        try {
+          const metrics = Object.fromEntries(fieldEntries.filter(([key]) => card.elements[key].value !== '')
+            .map(([key]) => [key, card.elements[key].valueAsNumber]));
+          const saved = await saveBodyReport(this.fm, { date: date.value, time: time.value, metrics,
+            weightKg: weight.valueAsNumber, bmrKcal: bmr.value ? bmr.valueAsNumber : null, reportSource: report.reportSource,
+            reportName: card.elements.reportName.value });
+          bubble.remove();
+          resolve(saved);
+        } catch (error) {
+          card.querySelector('.body-report-status').textContent = error.message || '保存失败，请重试';
+          submit.disabled = skip.disabled = false;
+        }
+      });
+    });
+  }
+
   // ===== 发送消息 =====
   // overrideText：非空时以该文本直接发送（体脂秤同步等系统触发路径），不读输入框、不带图片
   async sendMessage(overrideText = null) {
@@ -3068,16 +3140,50 @@ ${habits}
       } catch (e) {
         console.warn('[sendMessage] 图片预识别失败，回退为原图+文字直发:', e.message);
       }
-      if (recognition) {
-        userContent = text ? `${text}\n[图片识别] ${recognition}` : `[图片识别] ${recognition}`;
+      const bodyReport = parseBodyReportRecognition(recognition);
+      if (bodyReport.hasBodyReport) {
+        this._reqStage = 'waiting-user';
+        this._clearProcessingWatchdog();
+        this.hideTyping();
+        const summaries = [];
+        const evidence = [];
+        for (const report of bodyReport.reports) {
+          const saved = await this._confirmBodyReport(report);
+          if (!saved) continue;
+          const bmr = bodyMetricValue(saved, 'bmrKcal');
+          const more = Object.keys(BODY_METRICS).filter(key => !['weightKg', 'bmrKcal'].includes(key) && bodyMetricValue(saved, key) !== null).length;
+          summaries.push(`已记录 **${bodyMetricValue(saved, 'weightKg')} kg** · ${saved.date}${bmr != null
+            ? `\n\n基础代谢约 **${bmr} 千卡/天** · ${bodyReportSource(saved.report?.source, saved.report?.name)}` : ''}${more ? `\n\n同时记录了 ${more} 项身体指标，可在「健康 → 详细趋势」查看。` : ''}`);
+          evidence.push(saved.date + '\n' + bodyReadingLines(saved).map(line => '- ' + line).join('\n'));
+        }
+        recognition = [bodyReport.text, ...evidence].filter(Boolean).join('\n\n');
+        this.chatManager.addUserPhotoMessage(text || '', photos, recognition);
+        const message = summaries.join('\n\n') || (bodyReport.reports.length ? '已跳过这次体脂记录。' : '这张体脂报告的体重没读清，可以重新发一张。');
+        if (!bodyReport.text && (!text || /^(?:帮我|请)?(?:记录|保存|看一下|看看)?(?:今天的?)?(?:体重|体脂|称重|体脂报告)[。！]?$/u.test(text))) {
+          this.chatManager.addAssistantMessage(message);
+          this.addMessage('assistant', message);
+          this.setProcessing(false);
+          this.updateContextInfo();
+          this.renderFileTree().catch(() => {});
+          return;
+        }
+        this._reqStage = 'preparing';
+        this._reqStarted = Date.now();
+        this.showTyping();
+        userContent = [text, bodyReport.text && '[图片识别] ' + bodyReport.text,
+          '[体脂报告已处理] ' + (evidence.join('\n\n') || message)].filter(Boolean).join('\n\n');
       } else {
-        // 预识别失败/为空 — 回退旧行为：图片数组直发（视觉模型接管，行为同旧版）
-        const parts = [];
-        if (text) parts.push({ type: 'text', text });
-        for (const photo of photos) parts.push({ type: 'image_url', image_url: { url: photo } });
-        userContent = parts;
+        if (recognition) {
+          userContent = text ? `${text}\n[图片识别] ${recognition}` : `[图片识别] ${recognition}`;
+        } else {
+          // 预识别失败/为空 — 回退旧行为：图片数组直发（视觉模型接管，行为同旧版）
+          const parts = [];
+          if (text) parts.push({ type: 'text', text });
+          for (const photo of photos) parts.push({ type: 'image_url', image_url: { url: photo } });
+          userContent = parts;
+        }
+        this.chatManager.addUserPhotoMessage(text || '', photos, recognition);
       }
-      this.chatManager.addUserPhotoMessage(text || '', photos, recognition);
     } else {
       userContent = text;
       this.chatManager.addUserMessage(text, overrideText !== null);
@@ -3292,7 +3398,7 @@ ${habits}
       });
       const meas = {
         weightKg: raw.weightKg, impedanceOhm: raw.impedanceOhm,
-        bodyFatPercent: bodyFat, composition: comp, timestamp: raw.timestamp, deviceId: raw.deviceId,
+        bodyFatPercent: bodyFat, composition: comp, timestamp: raw.timestamp, deviceId: raw.deviceId, bmrKcal: raw.bmrKcal,
         algorithm: raw.protocol === 'welland' ? 'welland-segal-v1' : 'afu-b1-v1'
       };
 
@@ -3305,16 +3411,9 @@ ${habits}
       const diffStr = rec.diff === null ? '首次记录'
         : `${rec.diff > 0 ? '+' : ''}${rec.diff.toFixed(1)}kg（上次 ${(rec.prevWeight || 0).toFixed(1)}kg）`;
       let html = `⚖️ <b>${meas.weightKg.toFixed(1)}kg</b>　${diffStr}`;
-      if (bodyFat !== null) {
-        html += `<br>体脂率 <b>${bodyFat.toFixed(1)}%</b>（阻抗 ${Math.round(meas.impedanceOhm)}Ω）`;
-        if (comp) {
-          html += `<br>骨骼肌 ${comp.skeletalMusclePercent.toFixed(1)}% · 水分 ${comp.waterPercent.toFixed(1)}% · 骨量 ${comp.boneMassKg.toFixed(2)}kg`
-            + (comp.visceralFatIndex != null ? ` · 内脏脂肪 ${comp.visceralFatIndex}` : '');
-        }
-      } else {
-        html += '<br>（本次未测到阻抗，体脂率待下次赤脚测量）';
-      }
-      html += `<br><span style="color:var(--muted2);">已写入 BODY_METRICS.md${(raw.historyRecords || []).length > 0 ? `，补录秤内历史 ${raw.historyRecords.length} 条` : ''}</span>`;
+      const readingLines = bodyReadingLines(rec.measurement).filter(line => !line.startsWith('体重 '));
+      if (readingLines.length) html += '<br>' + readingLines.slice(0, 4).map(escapeHtml).join('<br>');
+      html += `<br><span style="color:var(--muted2);">已保存，可在详细趋势查看${(raw.historyRecords || []).length > 0 ? `，补录秤内历史 ${raw.historyRecords.length} 条` : ''}</span>`;
       resultEl.innerHTML = html;
       resultEl.style.display = '';
       liveEl.style.display = 'none';
@@ -3369,19 +3468,7 @@ ${habits}
       '[体脂秤同步] 刚完成一次蓝牙称重，数据已由系统写入 BODY_METRICS.md（体重趋势表与最新数据区均已更新，无需再写入）：',
       `- 体重：${meas.weightKg.toFixed(1)}kg（较上次：${diffStr}）`
     ];
-    if (meas.bodyFatPercent != null) {
-      lines.push(`- 体脂率：${meas.bodyFatPercent.toFixed(1)}%（阻抗 ${Math.round(meas.impedanceOhm)}Ω）`);
-      const c = meas.composition;
-      if (c) {
-        const seg = [
-          `骨骼肌率 ${c.skeletalMusclePercent.toFixed(1)}%`,
-          `水分率 ${c.waterPercent.toFixed(1)}%`,
-          `骨量 ${c.boneMassKg.toFixed(2)}kg`
-        ];
-        if (c.visceralFatIndex != null) seg.push(`内脏脂肪指数 ${c.visceralFatIndex}`);
-        lines.push(`- ${seg.join(' / ')}`);
-      }
-    }
+    lines.push(...bodyReadingLines(rec.measurement).filter(line => !line.startsWith('体重 ')).map(line => '- ' + line));
     lines.push('', '请读取 BODY_METRICS.md 中的最新数据，结合近 7 天饮食记录，给我这次称重的分析与建议（体重趋势怎么看、体脂/肌肉变化、饮食或运动要不要调整）。');
     this._sendWhenIdle(lines.join('\n'));
   }
@@ -4270,9 +4357,7 @@ ${habits}
 
     // 计算 BMI 和基础代谢（Mifflin-St Jeor）
     const bmi = (profile.weight / Math.pow(profile.height / 100, 2)).toFixed(1);
-    const bmr = profile.gender === '男'
-      ? Math.round(10 * profile.weight + 6.25 * profile.height - 5 * profile.age + 5)
-      : Math.round(10 * profile.weight + 6.25 * profile.height - 5 * profile.age - 161);
+    const bmr = estimateRestingCalories(profile.weight, profile.height, profile.age, profile.gender === '男');
 
     // 写入个性化 PROFILE.md
     const allergyLine = profile.allergy
@@ -4470,9 +4555,7 @@ updated: ${profile.startDate}
 
     // 计算 BMI 和基础代谢（Mifflin-St Jeor）
     const bmi = (profile.weight / Math.pow(profile.height / 100, 2)).toFixed(1);
-    const bmr = profile.gender === '男'
-      ? Math.round(10 * profile.weight + 6.25 * profile.height - 5 * profile.age + 5)
-      : Math.round(10 * profile.weight + 6.25 * profile.height - 5 * profile.age - 161);
+    const bmr = estimateRestingCalories(profile.weight, profile.height, profile.age, profile.gender === '男');
 
     // 写入个性化 PROFILE.md
     const allergyLine = profile.allergy
@@ -7474,6 +7557,33 @@ ${dayLog || '（昨日无修行动态）'}
     document.getElementById('healthFeedTab').addEventListener('click', () => this._selectHealthView('feed'));
     document.getElementById('healthTrendTab').addEventListener('click', () => this._selectHealthView('trend'));
     document.getElementById('trendWeeklyBtn').addEventListener('click', () => this._onWeeklyReportClick());
+    document.getElementById('trendBodyRecord').addEventListener('change', () => this._renderBodyReadings());
+    const plan = document.getElementById('healthCaloriePlan');
+    const form = document.getElementById('healthCaloriePlanForm');
+    for (const [key, activity] of Object.entries(CALORIE_ACTIVITY)) form.elements.activity.add(new Option(activity.label, key));
+    form.addEventListener('input', () => { form.dataset.editing = 'true'; });
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      const status = document.getElementById('healthCaloriePlanStatus');
+      const submit = form.querySelector('[type="submit"]');
+      submit.disabled = true;
+      try {
+        await saveCaloriePlan(this.fm, { enabled: form.elements.enabled.checked,
+          activity: form.elements.activity.value, deficit: form.elements.deficit.valueAsNumber });
+        const today = this.chatManager.getEffectiveToday();
+        const state = await saveNutritionGoalSnapshot(this.fm, today);
+        delete form.dataset.editing;
+        this._renderCaloriePlan(today, state.goals, state.history, state.plan);
+        status.textContent = '已保存';
+      } catch (error) { status.textContent = error.message; }
+      finally { submit.disabled = false; }
+    });
+    document.getElementById('chatMessages').addEventListener('click', event => {
+      if (!event.target.closest('[data-open-calorie-plan]')) return;
+      this._openHealthPage('trend');
+      plan.open = true;
+      plan.querySelector('summary').focus({ preventScroll: true });
+    });
     document.getElementById('healthDietHistory').addEventListener('toggle', event => {
       if (event.target.open && this._healthDietHistory?.length) this._renderHealthDietHistory();
     });
@@ -7486,7 +7596,7 @@ ${dayLog || '（昨日无修行动态）'}
       else this._hideHealthPage();
     });
     this.fm.onFilesChanged = paths => {
-      if (paths.includes(BODY_METRICS_KEY)) this._saveHealthGoals();
+      if (paths.some(path => [BODY_METRICS_KEY, BODY_HISTORY_KEY, CALORIE_PLAN_PATH, 'PROFILE.md', '.meta/metrics-manual.json'].includes(path))) this._saveHealthGoals();
       if (paths.some(path => [NUTRITION_GOAL_HISTORY_PATH, BODY_HISTORY_KEY, DIET_FIBER_PATH].includes(path))) {
         this._scheduleHealthRefresh();
       }
@@ -7712,7 +7822,9 @@ ${dayLog || '（昨日无修行动态）'}
   }
 
   async _renderTrend(data, current) {
-    const { today, weights, calories, exercises, errors } = data;
+    const { today, weights, calories, exercises, errors, goals, goalHistory, caloriePlan, bodyMeasurements } = data;
+    this._renderCaloriePlan(today, goals, goalHistory, caloriePlan);
+    this._renderBodyReadings(bodyMeasurements);
     const retry = '<div class="trend-empty">记录读取失败 <button class="btn" type="button" data-health-action="retry">重试</button></div>';
     const end = weights.filter(row => row.date <= today && row.date >= StatsManager._shiftDate(today, -29)).at(-1);
     const weight = StatsManager.buildWeightSvg(weights, { today, interactive: true });
@@ -7740,9 +7852,67 @@ ${dayLog || '（昨日无修行动态）'}
     }
   }
 
+  _renderBodyReadings(records) {
+    const select = document.getElementById('trendBodyRecord');
+    const output = document.getElementById('trendBodyReadings');
+    if (records) {
+      const selected = select.value;
+      this._bodyTrendRecords = [...records].sort((a, b) => b.date.localeCompare(a.date) || (b.measuredAt || '').localeCompare(a.measuredAt || ''));
+      select.replaceChildren(...this._bodyTrendRecords.map(row => {
+        const time = row.measuredAt ? new Date(row.measuredAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : '';
+        const weight = bodyMetricValue(row, 'weightKg');
+        return new Option([row.date, time, weight === null ? '' : `${weight} kg`].filter(Boolean).join(' · '), row.id);
+      }));
+      if (this._bodyTrendRecords.some(row => row.id === selected)) select.value = selected;
+      document.getElementById('trendBodyPicker').hidden = !this._bodyTrendRecords.length;
+    }
+    const row = this._bodyTrendRecords?.find(item => item.id === select.value);
+    output.replaceChildren();
+    if (!row) {
+      output.className = 'trend-empty';
+      output.textContent = '暂无身体指标记录';
+      return;
+    }
+    output.className = '';
+    const groups = new Map();
+    for (const reading of bodyReadingRows(row)) {
+      const key = reading.source + '/' + reading.sourceLabel;
+      if (!groups.has(key)) groups.set(key, { label: reading.sourceLabel, rows: [] });
+      groups.get(key).rows.push(reading);
+    }
+    output.innerHTML = [...groups.values()].map(group => `<section class="health-body-readings">
+      <h3>${escapeHtml(group.label)}</h3><dl>${group.rows.map(({ label, displayed }) =>
+        `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(displayed)}</dd></div>`).join('')}</dl></section>`).join('');
+  }
+
+  _renderCaloriePlan(today, goals, history, plan) {
+    const form = document.getElementById('healthCaloriePlanForm');
+    if (!form.dataset.editing) {
+      form.elements.enabled.checked = plan.enabled === true;
+      form.elements.activity.value = plan.activity ?? '';
+      form.elements.deficit.value = plan.deficit ?? '';
+    }
+    const target = goals.total;
+    const details = document.getElementById('healthCaloriePlanBasis');
+    const basis = target ? calorieBasisLines(calorieBasisForDate(today, history)) : [];
+    details.replaceChildren(...basis.map(line => {
+      const item = document.createElement('li');
+      item.textContent = line;
+      return item;
+    }));
+    details.hidden = !basis.length;
+    const amount = target && (target.min === target.max ? target.min : `${target.min}–${target.max}`);
+    document.getElementById('healthCaloriePlanCurrent').textContent = target
+      ? `${basis.length ? '当前估算目标' : '档案中的目标'} ${amount} 千卡/天`
+      : plan.enabled ? '等待可用的成人档案和称重数据，请核对活动量及计划缺口。' : '未设热量目标';
+  }
+
   // 生成 AI 周报（endDate 为周期最后一天），写入 weekly/<endDate>.md
   async _generateWeeklyReport(endDate) {
-    const { weights, calories } = await this.statsManager.getDailyStats();
+    const today = this.chatManager.getEffectiveToday();
+    const [{ weights, calories }, { goals, history }] = await Promise.all([
+      this.statsManager.getDailyStats(), loadNutritionGoalState(this.fm, today)
+    ]);
     const startDate = StatsManager._shiftDate(endDate, -6);
 
     // 近 7 天习惯完成情况（直接读原始 JSON，格式与 habit-manager 一致）
@@ -7797,12 +7967,17 @@ ${dayLog || '（昨日无修行动态）'}
     }
 
     const dataSection = StatsManager.buildWeeklyDataSection(weights, calories, habitSummary, endDate, macroNotes, exerciseText, petText);
+    const bodyText = await bodyAnalysisContext(this.fm, startDate, endDate);
     const prompt = `你是轻伴的周报助手。请基于以下真实数据生成本周（${startDate} ~ ${endDate}）减重周报，350-500 字。
 
 ${dataSection}
+${bodyText ? '\n## 身体指标记录\n' + bodyText : ''}
+
+## 当日热量目标与记录
+${weeklyCalorieTargets(calories.filter(row => row.date >= startDate && row.date <= endDate), today, goals, history)}
 
 ## 要求
-1. 数据必须原值引用，不得编造数据中不存在的信息
+1. 数据必须原值引用，不得编造数据中不存在的信息。热量评价按各日生效目标及记录覆盖，只对有据可查的日期比较，不把漏记当成实际摄入不足。体重可按统一单位比较。其他身体指标仅依据标明可比的读数计算变化，保留来源和原单位
 2. 结构：热量摄入解读 → 营养素与补剂 → 运动情况（有记录时结合时长/距离/消耗点评，无记录不展开）→ 体重变化 → 习惯完成情况 → 下周 1-3 条具体可执行的建议
 3. 「营养素与补剂」段：解读三大营养素日均与蛋白质是否达标（减脂期建议 1.2~1.6g/kg 体重）；结合「营养观察」指出微量元素缺口（如钙/omega-3/维C/B族/铁）；补剂建议**食物优先**，仅对持续出现的缺口用"可以考虑XX补剂"的措辞，注明个体差异、遵医嘱，不做诊断、不推荐剂量
 4. 语气温暖、不评判；数据缺失的维度如实说明"本周未记录"，不要臆测`;

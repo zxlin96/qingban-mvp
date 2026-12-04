@@ -128,7 +128,7 @@ test('体脂历史在真实保存入口去重，设备和算法隔离，旧数�
   assert.deepEqual(summary.otherReadings.map(row => row.value), [30, 40]);
   const cards = buildHealthFeed({ today, bodyMeasurements: rows });
   assert.equal(cards[0].chart.type, 'bodyTrack');
-  assert.match(cards[0].title, /同秤内脏脂肪指数下降 4级/);
+  assert.match(cards[0].title, /同秤内脏脂肪等级下降 4级/);
   const resolved = await resolveHealthReference(healthReference(cards[0]), { fm, today });
   assert.equal(resolved.facts.baseline, 12);
 });

@@ -18,7 +18,8 @@
 // 注意：秤只吐「体重+阻抗」，体脂率/水分/肌肉/骨量/内脏脂肪/蛋白质全部是
 // App 端用官方公式算出来的（下方 bodyFatPercent/bodyComposition）。
 
-import { BODY_HISTORY_KEY, BODY_METRICS_KEY, makeBodyMeasurement, upsertBodyMeasurement } from './body-measurements.js';
+import { BODY_HISTORY_KEY, BODY_METRICS_KEY, estimateRestingCalories, makeBodyMeasurement, upsertBodyMeasurement, validBmr } from './body-measurements.js';
+import { BODY_METRICS, bodyMetricText, pickBodyMetricValues } from './body-metrics-schema.js';
 
 // ===== AFU B1 协议常量 =====
 
@@ -477,6 +478,9 @@ export const AfuB1 = {
     return {
       waterPercent: 100.0 - bf - bonePct - proteinRate,
       skeletalMusclePercent,
+      musclePercent: s4,
+      muscleMassKg: muscleKg,
+      bonePercent: bonePct,
       boneMassKg,
       visceralFatIndex: vfal,
       proteinPercent: proteinRate,
@@ -811,27 +815,22 @@ function buildBodyMetrics(existing, measurement, profile, now, historyRecords, e
 
   // 最新数据区（含体成分时一并写入，AI 可直接读到）
   const bmi = (weightKg / Math.pow(profile.heightCm / 100, 2)).toFixed(1);
-  const bmr = profile.sex === 1
-    ? Math.round(10 * weightKg + 6.25 * profile.heightCm - 5 * profile.age + 5)
-    : Math.round(10 * weightKg + 6.25 * profile.heightCm - 5 * profile.age - 161);
+  const reportedBmr = validBmr(measurement.bmrKcal);
+  const bmr = reportedBmr ? measurement.bmrKcal : estimateRestingCalories(weightKg, profile.heightCm, profile.age, profile.sex === 1);
   const dateStr = `${yyyy}-${mmdd}`;
   const lines = [
     `- 日期: ${dateStr}`,
     `- 体重: ${kg1.toFixed(1)}kg`,
     `- BMI: ${bmi}`,
-    `- 基础代谢: ~${bmr} kcal`
+    `- 基础代谢: ~${bmr} kcal${reportedBmr ? '（蓝牙体脂秤估算）' : ''}`
   ];
   if (measurement.impedanceOhm) lines.push(`- 阻抗: ${Math.round(measurement.impedanceOhm)}Ω（体脂秤测量）`);
-  if (measurement.bodyFatPercent != null) {
-    lines.push(`- 体脂率: ${measurement.bodyFatPercent.toFixed(1)}%（体脂秤）`);
-    const c = measurement.composition;
-    if (c) {
-      lines.push(`- 骨骼肌率: ${c.skeletalMusclePercent.toFixed(1)}%`);
-      lines.push(`- 体水分率: ${c.waterPercent.toFixed(1)}%`);
-      lines.push(`- 蛋白质率: ${c.proteinPercent.toFixed(1)}%`);
-      lines.push(`- 骨量: ${c.boneMassKg.toFixed(2)}kg`);
-      if (c.visceralFatIndex != null) lines.push(`- 内脏脂肪指数: ${c.visceralFatIndex}`);
-    }
+  const values = pickBodyMetricValues({ ...measurement.composition, bodyFatPercent: measurement.bodyFatPercent });
+  const legacyLabels = { visceralFatIndex: '内脏脂肪指数', proteinPercent: '蛋白质率' };
+  for (const [key, value] of Object.entries(values)) {
+    const label = legacyLabels[key] ?? BODY_METRICS[key].label;
+    const displayed = bodyMetricText(key, Number(value.toFixed(2)));
+    lines.push(`- ${label}: ${displayed}${key === 'bodyFatPercent' ? '（体脂秤）' : ''}`);
   }
   const latestBlock = `## 最新数据\n${lines.join('\n')}`;
 
@@ -873,7 +872,7 @@ export async function recordBodyMeasurement(fm, measurement, profile, now = new 
   const dup = !result.addedRow;
   const kg1 = Math.round(measurement.weightKg * 10) / 10;
   scaleLog('I', `BODY_METRICS.md 已更新: ${dateStr} ${kg1.toFixed(1)}kg（上次 ${prevWeight === null ? '无' : prevWeight.toFixed(1) + 'kg'}，${dup ? '同日同重跳过追加' : `diff=${diff === null ? '-' : diff}，新增趋势行`}，历史补录 ${historyRecords.length} 条）`);
-  return result;
+  return { ...result, measurement: entry };
 }
 
 // ===== BLE 会话管理 =====
