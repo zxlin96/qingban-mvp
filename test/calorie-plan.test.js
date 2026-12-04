@@ -2,11 +2,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BODY_HISTORY_KEY, parseBodyReportRecognition, saveBodyReport } from '../js/body-measurements.js';
 import { recordBodyMeasurement } from '../js/scale-manager.js';
-import { calorieBasisForDate, goalsForDate, loadNutritionGoalState, saveCaloriePlan, weeklyCalorieTargets } from '../js/nutrition-goals.js';
+import { estimateCalorieActivity, EXERCISE_HISTORY_PATH } from '../js/calorie-planning.js';
+import { CALORIE_PLAN_PATH, calorieBasisForDate, goalsForDate, loadNutritionGoalState, NUTRITION_GOAL_HISTORY_PATH, saveCaloriePlan, weeklyCalorieTargets } from '../js/nutrition-goals.js';
 import { loadNutritionProgress, renderNutritionProgress } from '../js/nutrition-progress.js';
 import { buildHealthFeed, loadHealthData } from '../js/health-feed.js';
 import { StatsManager } from '../js/stats-manager.js';
 import { AutoDream } from '../js/auto-dream.js';
+import { LLMService } from '../js/llm-service.js';
 import { installWindowStub, mockFm } from './helpers.mjs';
 
 const date = '2026-12-04';
@@ -105,4 +107,89 @@ test('报告缺基础代谢时用档案与近期称重估算，缺有效输入�
   await fm.writeFile('PROFILE.md', '- 年龄: 16');
   assert.equal((await loadNutritionGoalState(fm, '2026-12-05')).goals.total, undefined);
   assert.equal((await loadNutritionGoalState(fm, '2026-12-05')).history[0].goals.total.min, 2250);
+});
+
+test('无需配置缺口或活动量，自动目标采用档案目标与秤的基础代谢', async () => {
+  const fm = mockFm({ 'PROFILE.md': profile });
+  await saveBodyReport(fm, { ...bodyReport, date }, now);
+  assert.equal((await loadNutritionGoalState(fm, date)).goals.total, undefined);
+
+  await fm.writeFile('PROFILE.md', `${profile}\n- **目标体重**: 80 kg\n- 目标日期: 2027-01-15`);
+  const state = await loadNutritionGoalState(fm, date);
+  const basis = calorieBasisForDate(date, state.history);
+  assert.deepEqual(state.plan, { enabled: true });
+  assert.equal(await fm.readFile(CALORIE_PLAN_PATH), null);
+  assert.deepEqual([basis.bmr, basis.activity, basis.exerciseDays, basis.deficitMode, basis.deficit, basis.decision],
+    [1699, 'light', 0, 'auto', 250, 'limited']);
+  assert.equal(state.goals.total.min, 2150);
+
+  await fm.writeFile('PROFILE.md', `${profile}\n- 目标体重: 80kg\n- 目标日期: 2026-12-01`);
+  assert.equal(calorieBasisForDate(date, (await loadNutritionGoalState(fm, date)).history).deficit, 200);
+  await fm.writeFile('PROFILE.md', `${profile}\n- 目标体重: 86kg`);
+  const maintenance = await loadNutritionGoalState(fm, date);
+  assert.equal(calorieBasisForDate(date, maintenance.history).deficit, 0);
+  assert.equal(maintenance.goals.total.min, 2400);
+
+  await fm.writeFile('PROFILE.md', profile);
+  await saveCaloriePlan(fm, { enabled: true, deficit: 0 });
+  const manual = await loadNutritionGoalState(fm, date);
+  assert.equal(calorieBasisForDate(date, manual.history).deficitMode, 'manual');
+  assert.equal(manual.goals.total.min, 2400);
+  await saveCaloriePlan(fm, { enabled: false });
+  assert.equal((await loadNutritionGoalState(fm, date)).goals.total, undefined);
+});
+
+test('用两段完整周的运动时长判断活动量，忽略当天和没有时长的训练', async () => {
+  const recentWeek = [-1, -3, -5].map(offset => ({ date: StatsManager._shiftDate(date, offset), durationMin: 40 }));
+  const priorWeek = [-8, -10, -12].map(offset => ({ date: StatsManager._shiftDate(date, offset), durationMin: 40 }));
+  const extra = [{ date, durationMin: 200 }, { date: '2026-11-25', durationMin: null }, { date: '2026-11-24', durationMin: 0 }];
+  assert.deepEqual(estimateCalorieActivity([...recentWeek, ...extra], date), { activity: 'light', exerciseDays: 3 });
+  const fm = mockFm({ 'PROFILE.md': `${profile}\n- 目标体重: 80kg`,
+    [EXERCISE_HISTORY_PATH]: JSON.stringify([...recentWeek, ...priorWeek, ...extra]) });
+  await saveBodyReport(fm, { ...bodyReport, date }, now);
+  const basis = calorieBasisForDate(date, (await loadNutritionGoalState(fm, date)).history);
+  assert.deepEqual([basis.activity, basis.exerciseDays, basis.maintenance], ['moderate', 6, 2718]);
+});
+
+test('按周复核只用完整记录小幅增加缺口，记录不足保持，下降过快则回调', async () => {
+  const review = '2026-12-11';
+  for (const scenario of [
+    { meals: 3, weight: 86, deficit: 250, decision: 'steady' },
+    { meals: 4, weight: 86, deficit: 300, decision: 'adjusted' },
+    { meals: 4, weight: 84.8, deficit: 150, decision: 'faster' },
+  ]) {
+    const fm = mockFm({ 'PROFILE.md': `${profile}\n- 目标体重: 80 kg\n- 目标日期: 2026-12-30` });
+    await saveBodyReport(fm, { ...bodyReport, date }, now);
+    assert.equal(calorieBasisForDate(date, (await loadNutritionGoalState(fm, date)).history).deficit, 250);
+    await fm.appendFile('BODY_METRICS.md', ['12-01', '12-02', '12-03', '12-05', '12-07', '12-09']
+      .map((day, index) => `| ${day} | ${index < 3 ? 86 : scenario.weight} | - |`).join('\n'));
+    const structured = { weight: null, total: 2150, meals: [
+      { name: '早餐', kcal: 500 }, { name: '午餐', kcal: 800 }, { name: '晚餐', kcal: 850 },
+    ] };
+    for (const day of ['06', '07', '08', '09'].slice(0, scenario.meals - 1)) {
+      await fm.writeFile(`diet/2026-12-${day}.md`, '## 早餐\n- 估算热量: 500 kcal\n## 午餐\n- 估算热量: 800 kcal\n## 晚餐\n- 估算热量: 850 kcal\n## 当日汇总\n- 总估算热量: 2150 kcal');
+    }
+    await fm.writeFile('.meta/metrics-manual.json', JSON.stringify({ '2026-12-10': structured, [review]: structured }));
+    await fm.writeFile('diet/2026-12-05.md', '## 早餐\n- 估算热量: 500 kcal\n## 当日汇总\n- 总估算热量: 500 kcal');
+    assert.equal(calorieBasisForDate('2026-12-10', (await loadNutritionGoalState(fm, '2026-12-10')).history).deficit, 250);
+    const { history } = await loadNutritionGoalState(fm, review);
+    const basis = calorieBasisForDate(review, history);
+    assert.deepEqual([basis.deficit, basis.decision, basis.mealDays], [scenario.deficit, scenario.decision, scenario.meals]);
+    assert.equal(calorieBasisForDate(date, history).target, 2150);
+  }
+});
+
+test('聊天读取当前记账日的估算依据，应用维护缺口档案', async () => {
+  const fm = mockFm({ 'PROFILE.md': `${profile}\n- 目标体重: 80 kg` });
+  await saveBodyReport(fm, { ...bodyReport, date }, now);
+  const service = new LLMService(fm, null, null);
+  const invoke = (name, path, content) => service.executeTool({ id: 'test', function: { name,
+    arguments: JSON.stringify({ path, content }) } }, { currentDate: date });
+  assert.equal(await fm.readFile(NUTRITION_GOAL_HISTORY_PATH), null);
+  const result = await invoke('read_file', NUTRITION_GOAL_HISTORY_PATH);
+  assert.match(result.content, /"deficit":200/);
+  assert.match((await invoke('write_file', CALORIE_PLAN_PATH, '{}')).content, /由应用维护/);
+  assert.match((await invoke('append_file', NUTRITION_GOAL_HISTORY_PATH, '{}')).content, /由应用维护/);
+  assert.equal(await fm.readFile(CALORIE_PLAN_PATH), null);
+  assert.equal(JSON.parse(await fm.readFile(NUTRITION_GOAL_HISTORY_PATH))[0].basis.deficit, 200);
 });

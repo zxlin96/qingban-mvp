@@ -3,7 +3,7 @@
 
 // ===== 版本号 =====
 // 每次发布修改版本号，App 启动时显示在顶栏，点击可查看 CHANGELOG
-const APP_VERSION = '3.39.0';
+const APP_VERSION = '3.40.0';
 const APP_VERSION_DATE = '2026-12-04';
 // 暴露版本到全局：启动诊断横幅据此判断新包是否真的加载到了最新代码
 window.__qbVersion = APP_VERSION;
@@ -15,6 +15,20 @@ const DRAFT_KEY = '.meta/daily-draft.json';
 const THEME_UPGRADE_KEY = 'qingban-theme-upgrade-335';
 
 const CHANGELOG = [
+  {
+    ver: '3.40.0', date: '2026-12-04',
+    items: [
+      '自动热量目标按档案目标体重和日期、近期运动、体重趋势及饮食记录估算缺口',
+      '自动缺口按周复核，已有手动设置优先，饮食卡和健康页可查看估算依据'
+    ]
+  },
+  {
+    ver: '3.39.1', date: '2026-12-04',
+    items: [
+      '体脂报告未识别出测量日期时默认填今天，可在确认前修改',
+      '确认体脂报告后继续生成 AI 解读，重试沿用已保存的数据'
+    ]
+  },
   {
     ver: '3.39.0', date: '2026-12-04',
     items: [
@@ -3048,9 +3062,9 @@ ${habits}
       <p class="body-report-status" role="status"></p>
       <div class="body-report-actions"><button type="button" class="btn" data-skip>跳过</button>
       <button type="submit" class="btn accent">确认记录</button></div>`;
-    card.querySelector('.settings-note').textContent = '请确认是你的记录';
+    card.querySelector('.settings-note').textContent = report.date ? '请确认是你的记录' : '日期未识别，已填今天，可修改';
     const { date, time, weight, bmr } = card.elements;
-    date.value = report.date;
+    date.value = report.date || this.chatManager._getToday();
     time.value = report.time;
     weight.value = report.weightKg;
     bmr.value = report.bmrKcal ?? '';
@@ -3106,6 +3120,7 @@ ${habits}
 
     // 构建用户消息
     let userContent;
+    let reportAnalysis = null;
     const photos = hasPhotos ? [...this.pendingPhotos] : [];
     if (hasPhotos) {
       // 有图片(支持多张) — 先显示用户消息，图片预识别放到 setProcessing 之后（状态条可显示「识别图片中」）
@@ -3146,7 +3161,7 @@ ${habits}
         this._clearProcessingWatchdog();
         this.hideTyping();
         const summaries = [];
-        const evidence = [];
+        const measurements = [];
         for (const report of bodyReport.reports) {
           const saved = await this._confirmBodyReport(report);
           if (!saved) continue;
@@ -3154,24 +3169,32 @@ ${habits}
           const more = Object.keys(BODY_METRICS).filter(key => !['weightKg', 'bmrKcal'].includes(key) && bodyMetricValue(saved, key) !== null).length;
           summaries.push(`已记录 **${bodyMetricValue(saved, 'weightKg')} kg** · ${saved.date}${bmr != null
             ? `\n\n基础代谢约 **${bmr} 千卡/天** · ${bodyReportSource(saved.report?.source, saved.report?.name)}` : ''}${more ? `\n\n同时记录了 ${more} 项身体指标，可在「健康 → 详细趋势」查看。` : ''}`);
-          evidence.push(saved.date + '\n' + bodyReadingLines(saved).map(line => '- ' + line).join('\n'));
+          measurements.push({ date: saved.date, readings: bodyReadingLines(saved) });
         }
+        const evidence = measurements.map(item => item.date + '\n' + item.readings.map(line => '- ' + line).join('\n'));
         recognition = [bodyReport.text, ...evidence].filter(Boolean).join('\n\n');
         this.chatManager.addUserPhotoMessage(text || '', photos, recognition);
-        const message = summaries.join('\n\n') || (bodyReport.reports.length ? '已跳过这次体脂记录。' : '这张体脂报告的体重没读清，可以重新发一张。');
-        if (!bodyReport.text && (!text || /^(?:帮我|请)?(?:记录|保存|看一下|看看)?(?:今天的?)?(?:体重|体脂|称重|体脂报告)[。！]?$/u.test(text))) {
-          this.chatManager.addAssistantMessage(message);
-          this.addMessage('assistant', message);
+        const reportOnly = !bodyReport.text && (!text || /^(?:帮我|请)?(?:记录|保存|看一下|看看)?(?:今天的?)?(?:体重|体脂|称重|体脂报告)[。！]?$/u.test(text));
+        const skippedMessage = bodyReport.reports.length ? '已跳过这次体脂记录。' : '这张体脂报告的体重没读清，可以重新发一张。';
+        if (reportOnly && !measurements.length) {
+          this._lastSendContext = null;
+          this.chatManager.addAssistantMessage(skippedMessage);
+          this.addMessage('assistant', skippedMessage);
           this.setProcessing(false);
           this.updateContextInfo();
-          this.renderFileTree().catch(() => {});
           return;
         }
-        this._reqStage = 'preparing';
-        this._reqStarted = Date.now();
+        if (measurements.length) {
+          reportAnalysis = { receipt: summaries.join('\n\n'), review: reportOnly && !healthRef ? {
+            kind: 'body-report', date: measurements.at(-1).date, facts: { measurements }, paths: [BODY_HISTORY_KEY]
+          } : null };
+        }
+        this.setProcessing(true);
         this.showTyping();
+        const analysisRequest = measurements.length ? '请解读本次已确认的体脂报告。有需要时查询截至测量日期的历史，仅用可比读数说明变化，优先讲最值得关注的一两项。' : '';
         userContent = [text, bodyReport.text && '[图片识别] ' + bodyReport.text,
-          '[体脂报告已处理] ' + (evidence.join('\n\n') || message)].filter(Boolean).join('\n\n');
+          '[体脂报告已处理] ' + (reportAnalysis?.review ? '请参考本轮已确认的测量数据。' : evidence.join('\n\n') || skippedMessage),
+          analysisRequest].filter(Boolean).join('\n\n');
       } else {
         if (recognition) {
           userContent = text ? `${text}\n[图片识别] ${recognition}` : `[图片识别] ${recognition}`;
@@ -3190,14 +3213,14 @@ ${habits}
     }
 
     // 保存上下文用于网络中断后重试（userContent 已含识别文字，重试不会重复识别）
-    this._lastSendContext = { userContent, sentPhotos: photos, healthRef };
+    this._lastSendContext = { userContent, sentPhotos: photos, healthRef, reportAnalysis };
 
     // 同一天内不压缩上下文，避免单天对话产生遗忘感
     // 上下文压缩改为仅在跨天(advanceDay)时通过存档+清空来处理
 
     try {
       // 调用流式 LLM 服务（实时渲染，首字即出；自带重试/中断恢复）
-      const result = await this._streamRender(userContent, healthRef);
+      const result = await this._streamRender(userContent, healthRef, reportAnalysis);
 
       // 记录到对话历史
       this.chatManager.addAssistantMessage(result.content, result.nutritionProgress);
@@ -3230,23 +3253,27 @@ ${habits}
         this._appendRetryButton(lastMsg);
       }
     } catch (err) {
-      this.hideTyping();
-      const lastMsg = document.querySelector('#chatMessages .message.assistant:last-child');
-      if (lastMsg && lastMsg.classList.contains('streaming')) {
-        lastMsg.classList.remove('streaming');
-        lastMsg.querySelector('.stream-cursor')?.remove();
-        const error = document.createElement('div');
-        error.textContent = '出错了：' + err.message;
-        lastMsg.appendChild(error);
-        this._appendRetryButton(lastMsg);
-      } else {
-        this.addMessage('assistant', `出错了：${err.message}`);
-        this._appendRetryButton(null);
-      }
+      this._showChatSendError(err, reportAnalysis);
     }
 
     this.setProcessing(false);
     this.updateContextInfo();
+  }
+
+  _showChatSendError(error, reportAnalysis) {
+    this.hideTyping();
+    const notice = reportAnalysis ? 'AI 解读暂未完成，可以重试。' : `出错了：${error.message}`;
+    const content = [reportAnalysis?.receipt, notice].filter(Boolean).join('\n\n');
+    const last = document.querySelector('#chatMessages .message.assistant:last-child');
+    if (last?.classList.contains('streaming')) {
+      last.classList.remove('streaming');
+      last.querySelector('.stream-cursor')?.remove();
+      const message = document.createElement('div');
+      message.textContent = notice;
+      last.appendChild(message);
+    } else this.addMessage('assistant', content);
+    if (reportAnalysis) this.chatManager.addAssistantMessage(content);
+    this._appendRetryButton(null);
   }
 
   // 添加重试按钮到消息元素
@@ -3270,7 +3297,7 @@ ${habits}
   async _retryLastMessage() {
     if (!this._lastSendContext || this.isProcessing) return;
 
-    const { userContent, healthRef } = this._lastSendContext;
+    const { userContent, healthRef, reportAnalysis } = this._lastSendContext;
 
     // 移除历史中最后一条 assistant 消息（可能是部分内容或错误）
     const history = this.chatManager.getHistory();
@@ -3289,7 +3316,7 @@ ${habits}
     this.showTyping();
 
     try {
-      const result = await this._streamRender(userContent, healthRef);
+      const result = await this._streamRender(userContent, healthRef, reportAnalysis);
 
       this.chatManager.addAssistantMessage(result.content, result.nutritionProgress);
 
@@ -3311,9 +3338,7 @@ ${habits}
         this._appendRetryButton(lastMsg);
       }
     } catch (err) {
-      this.hideTyping();
-      this.addMessage('assistant', `出错了：${err.message}`);
-      this._appendRetryButton(null);
+      this._showChatSendError(err, reportAnalysis);
     }
 
     this.setProcessing(false);
@@ -3495,16 +3520,26 @@ ${habits}
   }
 
   // 流式调用 LLM 并实时渲染（被 sendMessage / _retryLastMessage 复用）
-  async _streamRender(userContent, healthRef = null) {
+  async _streamRender(userContent, healthRef = null, reportAnalysis = null) {
     const container = document.getElementById('chatMessages');
     let bubble, segment;
     let fullText = '', thinking = '', curTool = '', textStart = 0, thinkingStart = 0;
     const following = () => container.scrollHeight - container.scrollTop - container.clientHeight < 48;
+    if (reportAnalysis?.receipt) {
+      const follow = following();
+      const typing = document.getElementById('typingIndicator');
+      bubble = this._createStreamingMessage();
+      const receipt = document.createElement('div');
+      receipt.className = 'body-report-receipt';
+      receipt.innerHTML = this.formatMarkdown(reportAnalysis.receipt);
+      bubble.appendChild(receipt);
+      if (typing) container.appendChild(typing);
+      if (follow) this._scrollToBottom();
+    }
     const ensureBubble = () => {
-      if (bubble) return bubble;
       this._clearProcessingWatchdog();
       this.hideTyping();
-      bubble = this._createStreamingMessage();
+      bubble ??= this._createStreamingMessage();
       return bubble;
     };
     const render = (text = fullText, final = false, expandThinking = final) => {
@@ -3573,7 +3608,7 @@ ${habits}
     }).catch(() => null) : null;
     const healthReview = healthCard ? {
       kind: healthCard.kind, date: healthCard.date, facts: healthCard.facts, paths: healthCard.paths
-    } : null;
+    } : reportAnalysis?.review ?? null;
     const result = healthRef && !healthReview
       ? { content: '现在找不到这张健康卡对应的记录，暂时无法核对。可以回到健康页刷新，查看最新记录。', toolCalls: [] }
       : await this.llmService.chatStream(
@@ -3583,6 +3618,7 @@ ${habits}
       { currentDate: healthReview ? today : this.chatManager.currentDate, preferenceSource, onAskUser, healthReview },
       onText, onTool, onThinking
     );
+    if (reportAnalysis && !result.content?.trim()) throw new Error('模型未返回解读');
     this.hideTyping();
     if (bubble || result.content) render(result.content || '', true);
     const nutritionProgress = await loadNutritionProgress(result.toolCalls, this.fm, this.exerciseManager, today)
@@ -3599,7 +3635,8 @@ ${habits}
       bubble.classList.remove('streaming');
       if (!bubble.childElementCount) bubble.remove();
     }
-    return { ...result, nutritionProgress };
+    const content = [reportAnalysis?.receipt, result.content].filter(Boolean).join('\n\n');
+    return { ...result, content, nutritionProgress };
   }
 
   // 更新流式消息内容（思考区域 + 正文）
@@ -7569,7 +7606,7 @@ ${dayLog || '（昨日无修行动态）'}
       submit.disabled = true;
       try {
         await saveCaloriePlan(this.fm, { enabled: form.elements.enabled.checked,
-          activity: form.elements.activity.value, deficit: form.elements.deficit.valueAsNumber });
+          activity: form.elements.activity.value, deficit: form.elements.deficit.value ? form.elements.deficit.valueAsNumber : null });
         const today = this.chatManager.getEffectiveToday();
         const state = await saveNutritionGoalSnapshot(this.fm, today);
         delete form.dataset.editing;
@@ -7904,7 +7941,7 @@ ${dayLog || '（昨日无修行动态）'}
     const amount = target && (target.min === target.max ? target.min : `${target.min}–${target.max}`);
     document.getElementById('healthCaloriePlanCurrent').textContent = target
       ? `${basis.length ? '当前估算目标' : '档案中的目标'} ${amount} 千卡/天`
-      : plan.enabled ? '等待可用的成人档案和称重数据，请核对活动量及计划缺口。' : '未设热量目标';
+      : plan.enabled ? '需要可用的成人档案、目标体重和近期称重。可以在聊天里告诉轻伴你的目标体重。' : '未设热量目标';
   }
 
   // 生成 AI 周报（endDate 为周期最后一天），写入 weekly/<endDate>.md

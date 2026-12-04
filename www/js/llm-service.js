@@ -7,6 +7,7 @@ import { moveDate } from './index-manager.js';
 import { loadFoodCatalog, lookupFood } from './food-catalog.js';
 import { bodyAnalysisContext } from './body-measurements.js';
 import { BODY_METRICS } from './body-metrics-schema.js';
+import { CALORIE_PLAN_PATH, loadNutritionGoalState, NUTRITION_GOAL_HISTORY_PATH } from './nutrition-goals.js';
 
 const READ_ONLY_TOOLS = new Set([
   'read_file', 'search_files', 'get_habit_status', 'suggest_habit', 'get_exercise_status',
@@ -802,8 +803,12 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
     let displayName = name;
 
     try {
+      const caloriePlanFile = args.path === CALORIE_PLAN_PATH || args.path === NUTRITION_GOAL_HISTORY_PATH;
       switch (name) {
         case 'read_file':
+          if (args.path === NUTRITION_GOAL_HISTORY_PATH && moveDate(context?.currentDate, 0)) {
+            await loadNutritionGoalState(this.fm, context.currentDate);
+          }
           result = await this.fm.readFile(args.path);
           if (result === null) {
             result = `Error: file not found: ${args.path}`;
@@ -812,6 +817,10 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
           break;
 
         case 'write_file':
+          if (caloriePlanFile) {
+            result = 'Error: 热量估算和手动缺口由应用维护。用户明确指定每日摄入目标时，可更新 BODY_METRICS.md 的营养目标。';
+            break;
+          }
           if (args.path === PREFERENCES_PATH) {
             result = 'Error: 饮食偏好请调用 remember_preference';
             break;
@@ -828,6 +837,10 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
           break;
 
         case 'append_file':
+          if (caloriePlanFile) {
+            result = 'Error: 热量估算和手动缺口由应用维护。用户明确指定每日摄入目标时，可更新 BODY_METRICS.md 的营养目标。';
+            break;
+          }
           if (args.path === PREFERENCES_PATH) {
             result = 'Error: 饮食偏好请调用 remember_preference';
             break;

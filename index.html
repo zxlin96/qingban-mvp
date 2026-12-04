@@ -813,10 +813,10 @@ try {
         <form id="healthCaloriePlanForm" class="body-report-form">
           <label class="calorie-plan-enable"><input type="checkbox" name="enabled"> 自动估算摄入目标</label>
           <div class="body-report-fields">
-            <label>日常活动量<select name="activity"><option value="">请选择</option></select></label>
-            <label>计划缺口（千卡/天）<input type="number" name="deficit" min="0" max="500" step="1" inputmode="numeric"></label>
+            <label>日常活动量<select name="activity"><option value="">按近期记录估算</option></select></label>
+            <label>手动缺口（千卡/天）<input type="number" name="deficit" min="0" max="500" step="1" inputmode="numeric" placeholder="留空自动估算"></label>
           </div>
-          <p class="settings-note">活动量包含平时锻炼。维持体重时可填写 0。</p>
+          <p class="settings-note">活动量包含平时锻炼。缺口留空时，按档案目标和近期记录每周复核。</p>
           <div class="body-report-actions"><span id="healthCaloriePlanStatus" role="status"></span><button type="submit" class="btn accent">保存目标设置</button></div>
         </form>
         <ul id="healthCaloriePlanBasis" hidden></ul>
