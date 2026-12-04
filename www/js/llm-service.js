@@ -17,11 +17,35 @@ const HEALTH_REVIEW_TOOLS = new Set(['read_file', 'search_files', 'get_exercise_
 const NEEDS_FULL_FILE = /^(?:diet\/|rules\/|BODY_METRICS\.md$|PROFILE\.md$)/;
 const TOOL_PAGE_BUDGET = 1200;
 const TOOL_HISTORY_BUDGET = 4000;
+const ASK_USER_OPEN = '<ask_user';
+const ASK_USER_TEXT = /(?:^|\r?\n) {0,3}<ask_user["']?[ \t]*>\s*<question>([^<>]+)<\/question>\s*<options>([\s\S]*?)<\/options>\s*<\/ask_user>\s*$/;
 const fiberFoodFields = {
   name: { type: 'string', description: '日志记录的食物名称' },
   preparation: { type: 'string', enum: ['raw', 'cooked', 'prepared'], description: '生、熟、即食。未知时留空' },
   grams: { type: 'number', description: '吃掉的可食重量（克）。无分量依据时留空' }
 };
+
+function askUserBufferStart(text) {
+  const marker = text.indexOf(ASK_USER_OPEN);
+  if (marker !== -1) return marker;
+  const tail = text.lastIndexOf('<');
+  return tail >= 0 && ASK_USER_OPEN.startsWith(text.slice(tail)) ? tail : text.length;
+}
+
+function readTextQuestion(text) {
+  const match = ASK_USER_TEXT.exec(text);
+  if (!match) return null;
+  const before = text.slice(0, match.index + match[0].indexOf(ASK_USER_OPEN));
+  // 代码块里的标签是示例，留在原正文中。
+  if (before.split('```').length % 2 === 0) return null;
+  const question = match[1].trim();
+  let options;
+  try { options = JSON.parse(match[2]); } catch (_) { return null; }
+  if (!question || !Array.isArray(options) || options.some(option => typeof option !== 'string' || !option.trim())) {
+    return null;
+  }
+  return { before, question, options: options.map(option => option.trim()) };
+}
 
 export class LLMService {
   constructor(fileManager, mockLLM, onDemandLoader) {
@@ -1341,25 +1365,43 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
     this._pendingCacheKey = null;
 
     const { requestContext, messages, tools } = await this._prepareChat(userMessage, conversationHistory, context);
+    const askUser = requestContext.onAskUser || this.onAskUser;
+    const canAskFromText = typeof askUser === 'function';
     let finalContent = '';
     let finalThinking = '';
+    const appendText = chunk => {
+      if (!chunk) return;
+      finalContent += chunk;
+      onTextChunk?.(chunk, finalContent);
+    };
 
     for (let round = 0; round < this.maxToolRounds; round++) {
       // 调用流式接口（带 try-catch 防止网络错误直接中断）
       const roundTextStart = finalContent.length;
       const requestMessages = this._toolBudgetMessages(messages);
       const trace = this._trackRound(requestMessages, tools);
+      let pendingText = '';
       let response;
       try {
         response = await this.llm.chatStream(requestMessages, tools, requestContext, (chunk) => {
-          finalContent += chunk;
-          if (onTextChunk) onTextChunk(chunk, finalContent);
+          if (!canAskFromText) {
+            appendText(chunk);
+            return;
+          }
+          // 开始标签可能横跨多个增量，先保留可能属于追问的文字。
+          const bufferingQuestion = pendingText.startsWith(ASK_USER_OPEN);
+          pendingText += chunk;
+          if (bufferingQuestion) return;
+          const bufferStart = askUserBufferStart(pendingText);
+          appendText(pendingText.slice(0, bufferStart));
+          pendingText = pendingText.slice(bufferStart);
         }, (thinkingChunk) => {
           finalThinking += thinkingChunk;
           if (onThinkingChunk) onThinkingChunk(thinkingChunk, finalThinking);
         });
       } catch (llmErr) {
         // LLM 调用失败 — 如果已有部分内容，返回部分内容
+        appendText(pendingText);
         if (finalContent) {
           return {
             content: finalContent + '\n\n⚠️ （网络中断，回复可能不完整，可点击重试）',
@@ -1370,6 +1412,11 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
         }
         throw llmErr;
       }
+
+      const canReadQuestion = canAskFromText && !['error', 'length', 'max_tokens'].includes(response.stop_reason);
+      const roundText = response.content || finalContent.slice(roundTextStart) + pendingText;
+      const textQuestion = canReadQuestion ? readTextQuestion(roundText) : null;
+      appendText(textQuestion ? textQuestion.before.slice(finalContent.length - roundTextStart) : pendingText);
 
       // 累加 token 用量
       trace.inputTokens = response.usage?.prompt_tokens || null;
@@ -1417,6 +1464,18 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
 
       // 如果没有工具调用，返回最终回复
       if (!response.tool_calls || response.tool_calls.length === 0) {
+        if (textQuestion) {
+          const { before, question, options } = textQuestion;
+          const questionText = [question, ...options.map((option, index) => `${index + 1}. ${option}`)].join('\n');
+          if (round + 1 < this.maxToolRounds) {
+            const answer = await askUser(question, options, true);
+            // 上游没有发出工具调用，按正常的对话角色回传问题和回答。
+            messages.push({ role: 'assistant', content: before + questionText }, { role: 'user', content: answer });
+            continue;
+          }
+          // 本轮没有后续请求额度时，保留可在输入框回答的问题。
+          appendText(questionText);
+        }
         return {
           content: finalContent || response.content,
           toolCalls: this.toolCallLog,
@@ -1428,7 +1487,7 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
       // 添加助手消息（包含工具调用）到消息列表
       messages.push({
         role: 'assistant',
-        content: response.content,
+        content: textQuestion ? textQuestion.before : response.content,
         tool_calls: response.tool_calls,
         _pendingAction: response._pendingAction
       });

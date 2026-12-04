@@ -3,7 +3,7 @@
 
 // ===== 版本号 =====
 // 每次发布修改版本号，App 启动时显示在顶栏，点击可查看 CHANGELOG
-const APP_VERSION = '3.40.0';
+const APP_VERSION = '3.40.1';
 const APP_VERSION_DATE = '2026-12-04';
 // 暴露版本到全局：启动诊断横幅据此判断新包是否真的加载到了最新代码
 window.__qbVersion = APP_VERSION;
@@ -15,6 +15,12 @@ const DRAFT_KEY = '.meta/daily-draft.json';
 const THEME_UPGRADE_KEY = 'qingban-theme-upgrade-335';
 
 const CHANGELOG = [
+  {
+    ver: '3.40.1', date: '2026-12-04',
+    items: [
+      '模型把追问和选项写进回复正文时，轻伴可以显示为可点选的追问卡片，答完继续对话'
+    ]
+  },
   {
     ver: '3.40.0', date: '2026-12-04',
     items: [

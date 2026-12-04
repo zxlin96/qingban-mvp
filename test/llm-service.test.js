@@ -215,6 +215,87 @@ describe('executeTool 工具执行', () => {
   });
 });
 
+describe('流式正文里的追问', () => {
+  const question = '现在练还是晚饭前练？';
+  const options = ['现在就去', '晚饭前去'];
+  const tagged = `<ask_user">\n<question>${question}</question>\n<options>${JSON.stringify(options)}</options>\n</ask_user>`;
+
+  test('接收分片的标签，显示追问并以对话消息回传选择', async () => {
+    const { svc } = newSvc();
+    const texts = [];
+    const intro = '可以先做热身。\n\n';
+    const followup = '等练完再告诉我实际组数。';
+    let calls = 0;
+    svc.llm = {
+      async chatStream(messages, _tools, _context, onChunk) {
+        if (calls++ === 0) {
+          onChunk(intro + tagged.slice(0, 3));
+          onChunk(tagged.slice(3, 9));
+          onChunk(tagged.slice(9));
+          return { content: intro + tagged };
+        }
+        assert.deepEqual(messages.slice(-2), [
+          { role: 'assistant', content: intro + question + '\n1. 现在就去\n2. 晚饭前去' },
+          { role: 'user', content: '晚饭前去' },
+        ]);
+        onChunk(followup);
+        return { content: followup };
+      },
+    };
+    const result = await svc.chatStream('今天什么时候练？', [], {
+      async onAskUser(text, choices, allowCustom) {
+        assert.equal(text, question);
+        assert.deepEqual(choices, options);
+        assert.equal(allowCustom, true);
+        assert.deepEqual(texts, [intro]);
+        return choices[1];
+      },
+    }, (_chunk, full) => texts.push(full));
+    assert.equal(calls, 2);
+    assert.equal(result.content, intro + followup);
+    assert.deepEqual(texts, [intro, intro + followup]);
+  });
+
+  test('同一回复已有标准追问时只询问一次', async () => {
+    const { svc } = newSvc();
+    let asked = 0;
+    svc.llm = {
+      async chatStream(messages, _tools, _context, onChunk) {
+        if (messages.at(-1).role === 'tool') {
+          assert.equal(messages.at(-1).tool_call_id, 'real-question');
+          assert.equal(messages.at(-2).content, '先热身。\n');
+          onChunk('好。');
+          return { content: '好。' };
+        }
+        onChunk('先热身。\n' + tagged);
+        return { content: '先热身。\n' + tagged, tool_calls: [toolCall('ask_user', { question, options }, 'real-question')] };
+      },
+    };
+    const result = await svc.chatStream('安排一下运动', [], {
+      async onAskUser() { asked++; return options[0]; },
+    });
+    assert.equal(asked, 1);
+    assert.equal(result.content, '先热身。\n好。');
+  });
+
+  test('保留代码示例和无效标签，最后一轮的有效追问显示为可直接回答的正文', async () => {
+    const { svc } = newSvc();
+    svc.maxToolRounds = 1;
+    const context = { onAskUser: () => assert.fail('无需打开交互卡片') };
+    for (const [content, expected] of [
+      ['```xml\n' + tagged + '\n```', '```xml\n' + tagged + '\n```'],
+      [tagged.replace(JSON.stringify(options), '{"invalid":true}'), tagged.replace(JSON.stringify(options), '{"invalid":true}')],
+      [tagged, question + '\n1. 现在就去\n2. 晚饭前去'],
+    ]) {
+      svc.llm = { async chatStream(_messages, _tools, _context, onChunk) {
+        onChunk(content);
+        return { content };
+      } };
+      assert.equal((await svc.chatStream('今天练什么？', [], context)).content, expected);
+    }
+  });
+});
+
 describe('chat() 主流程（Function Calling 循环 + 响应缓存）', () => {
   function makeLLM(responses) {
     const calls = [];
