@@ -6,6 +6,7 @@
 
 import { DietRecorder } from './diet-recorder.js';
 import { BODY_METRICS } from './body-metrics-schema.js';
+import { requestHabitHttp } from './habit-http.js';
 
 const bodyReportFields = Object.entries(BODY_METRICS).map(([key, { label, unit, aliases }]) =>
   key + '=' + [label, ...(aliases ?? [])].join('/') + (unit ? '（' + unit + '）' : '')).join('、');
@@ -41,6 +42,15 @@ export class SparkLLM {
     const s = (typeof window !== 'undefined' && window.QINGBAN_SETTINGS) || {};
     if (!s.customHeaders) return {};
     try { return JSON.parse(s.customHeaders); } catch (_) { return {}; }
+  }
+
+  _openaiHeaders() {
+    return { Authorization: `Bearer ${this.apiKey}`, 'Content-Type': 'application/json', ...this._getCustomHeaders() };
+  }
+
+  _anthropicHeaders() {
+    return { 'x-api-key': this.apiKey, 'anthropic-version': '2023-06-01',
+      'Content-Type': 'application/json', ...this._getCustomHeaders() };
   }
 
   // OpenAI chat completions 目标地址（v3.25.0）
@@ -95,11 +105,7 @@ export class SparkLLM {
       for (let attempt = 0; attempt <= retries; attempt++) {
         signal?.throwIfAborted();
         try {
-          const headers = {
-            'Authorization': `Bearer ${this.apiKey}`,
-            'Content-Type': 'application/json',
-            ...this._getCustomHeaders(),
-          };
+          const headers = this._openaiHeaders();
           const resp = await this._postJson(targetUrl, headers, payload, controller.signal, useNativeTimeout && timeoutMs);
           const text = resp.body;
           if (!resp.ok) {
@@ -152,12 +158,7 @@ export class SparkLLM {
       for (let attempt = 0; attempt <= retries; attempt++) {
         signal?.throwIfAborted();
         try {
-          const headers = {
-            'x-api-key': this.apiKey,
-            'anthropic-version': '2023-06-01',
-            'Content-Type': 'application/json',
-            ...this._getCustomHeaders(),
-          };
+          const headers = this._anthropicHeaders();
           const resp = await this._postJson(`${this.baseURL}/v1/messages`, headers, payload, controller.signal, useNativeTimeout && timeoutMs);
           const text = resp.body;
           if (!resp.ok) {
@@ -467,6 +468,11 @@ export class SparkLLM {
     const imgTimeoutMs = hasImages ? Math.max((settings.requestTimeout || 120) * 1000, 180000) : undefined;
     const habitRefresh = context?.task === 'habit_refresh';
     const timeoutMs = context?.requestTimeoutMs ?? imgTimeoutMs;
+    const onTrace = habitRefresh && context.onTrace;
+    const tracedRequest = (payload, headers, json, stream = json, format = this.apiFormat) => requestHabitHttp({
+      urls: { json, stream }, headers, payload, format, model: this.apkMode ? modelName : null,
+      signal: context.signal, timeoutMs, onTrace,
+    });
     // 只向 DeepSeek 官方 API 发送其扩展字段。其他兼容端点继续用通用请求。
     const deepSeekHabit = habitRefresh && /^https:\/\/api\.deepseek\.com(?=\/|$)/i.test(this.baseURL);
     const maxTokens = context?.maxOutputTokens || settings.maxOutputTokens || window.QINGBAN_CONFIG?.maxOutputTokens || 8192;
@@ -494,6 +500,7 @@ export class SparkLLM {
         tools: anthropicTools,
         ...(deepSeekHabit && { thinking: { type: 'disabled' } }),
       };
+      if (onTrace) return tracedRequest(payload, this._anthropicHeaders(), `${this.baseURL}/v1/messages`);
 
       try {
         emitSent();
@@ -515,6 +522,7 @@ export class SparkLLM {
         ...(deepSeekHabit && { thinking: { type: 'disabled' } }),
         ...(deepSeekHabit && !context.plainFormat && { response_format: { type: 'json_object' } }),
       };
+      if (onTrace) return tracedRequest(payload, this._openaiHeaders(), this._openaiChatUrl(), undefined, 'openai');
 
       try {
         emitSent();
@@ -545,6 +553,7 @@ export class SparkLLM {
     } else {
       // ===== 开发模式（后端代理） =====
       const payload = { messages, tools: tools || undefined, max_tokens: context?.maxOutputTokens };
+      if (onTrace) return tracedRequest(payload, { 'Content-Type': 'application/json' }, this.endpoint, this.streamEndpoint, 'openai');
 
       try {
         emitSent();

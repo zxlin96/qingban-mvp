@@ -17,7 +17,7 @@ const FORMAT_RETRY_PROMPT = '\n上次输出未能读取。请直接返回一个�
 const FORMAT_RETRY_TOKENS = estimateTokens(FORMAT_RETRY_PROMPT);
 
 function isConnectionInterrupted(error) {
-  return /^(unexpected end of stream|connection reset|socket hang up|failed to fetch|failed to connect|unable to resolve host|networkerror|network request failed)/i
+  return /^(unexpected end of stream|connection reset|socket hang up|failed to fetch|failed to connect|unable to resolve host|network ?error|network request failed)/i
     .test(error?.message ?? error);
 }
 
@@ -255,6 +255,7 @@ export class ProfileLearner {
         new Promise((_, reject) => {
           timer = setTimeout(() => {
             const error = new HabitModelTimeout(`习惯刷新超时（${Math.round(timeoutMs / 1000)} 秒，${batch.stats.stage}）`);
+            if (batch.stats.stage.startsWith('等待')) batch.report('transport', { trace: { type: 'timeout', at: Date.now() } });
             controller.abort(error);
             reject(error);
           }, timeoutMs);
@@ -309,14 +310,26 @@ export class ProfileLearner {
       }
     }
     let observations = [];
+    let tracedReply = false;
+    const analysis = (stage, message) => {
+      if (tracedReply) report('transport', { trace: { type: 'analysis', at: Date.now(), stage, message } });
+    };
     if (records.length) {
       prepareInput();
       stats.stage = progress ? `等待 ${progress.date} 的模型回复` : '等待模型回复';
       const read = async (requestMessages, retryReason) => {
-        const response = await this._requestHabitModel(requestMessages, { signal, deadline, retryReason, stats, report });
+        tracedReply = false;
+        const response = await this._requestHabitModel(requestMessages, { signal, deadline, retryReason, stats, report,
+          onReply: () => { tracedReply = true; } });
         signal.throwIfAborted();
         report('verify');
-        return parseObservations(response, records, candidates);
+        analysis('verify');
+        try {
+          return parseObservations(response, records, candidates);
+        } catch (error) {
+          analysis('verifyError', habitFailure(error));
+          throw error;
+        }
       };
       try {
         observations = await read(messages);
@@ -335,10 +348,18 @@ export class ProfileLearner {
 
     stats.stage = '保存已核验的习惯观察';
     report('save');
-    return this._saveBatch({ original, date, progress, signal, sourceFiles, observations });
+    analysis('save');
+    try {
+      const saved = await this._saveBatch({ original, date, progress, signal, sourceFiles, observations });
+      analysis(saved ? 'saved' : 'skipped');
+      return saved;
+    } catch (error) {
+      analysis('saveError', habitFailure(signal.reason || error));
+      throw error;
+    }
   }
 
-  async _requestHabitModel(messages, { signal, deadline, retryReason, stats, report }) {
+  async _requestHabitModel(messages, { signal, deadline, retryReason, stats, report, onReply }) {
     const inputTokens = messages.reduce((total, message) => total + estimateTokens(message.content), 0);
     const plainFormat = retryReason === 'format';
     while (true) {
@@ -350,6 +371,11 @@ export class ProfileLearner {
         return await this.llm.chat(messages, null, {
           task: 'habit_refresh', signal, retries: 0, maxOutputTokens: stats.maxOutputTokens,
           plainFormat, requestTimeoutMs: Math.max(1, deadline - startedAt),
+          onTrace: event => {
+            if (signal.aborted) return;
+            if (event.type === 'done') onReply();
+            report('transport', { trace: event });
+          },
         });
       } catch (error) {
         signal.throwIfAborted();

@@ -101,6 +101,9 @@ const server = http.createServer(async (req, res) => {
 
   // 流式聊天代理 — SSE 转发
   if (req.url === '/api/chat/stream' && req.method === 'POST') {
+    const controller = new AbortController();
+    const cancelUpstream = () => controller.abort();
+    res.once('close', cancelUpstream);
     try {
       const raw = await readBody(req);
       const payload = JSON.parse(raw);
@@ -115,7 +118,8 @@ const server = http.createServer(async (req, res) => {
           'Authorization': `Bearer ${XF_API_KEY}`,
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        signal: controller.signal,
       });
 
       if (!upstream.ok) {
@@ -127,31 +131,39 @@ const server = http.createServer(async (req, res) => {
       }
 
       // 透传 SSE 流
-      res.writeHead(200, {
-        'Content-Type': 'text/event-stream; charset=utf-8',
+      const headers = {
+        'Content-Type': upstream.headers.get('content-type') || 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache',
         'Connection': 'keep-alive'
-      });
+      };
+      const requestId = upstream.headers.get('x-request-id') || upstream.headers.get('request-id');
+      if (requestId) headers['X-Request-ID'] = requestId;
+      res.writeHead(200, headers);
+      res.flushHeaders();
 
       const reader = upstream.body.getReader();
-      const pump = async () => {
-        while (true) {
+      try {
+        while (!controller.signal.aborted) {
           const { done, value } = await reader.read();
           if (done) break;
           res.write(value);
         }
-        res.end();
-      };
-      pump().catch(e => {
-        console.error('[流式代理错误]', e.message);
-        res.end();
-      });
+      } finally {
+        reader.releaseLock();
+      }
+      if (!res.destroyed) res.end();
 
       console.log(`[STREAM ${new Date().toLocaleTimeString('zh-CN')}] msgs=${payload.messages.length} tools=${payload.tools?.length || 0}`);
     } catch (e) {
-      res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ error: true, message: '流式代理请求失败: ' + e.message }));
+      if (controller.signal.aborted || res.destroyed) return;
+      if (res.headersSent) res.destroy(e);
+      else {
+        res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: true, message: '流式代理请求失败: ' + e.message }));
+      }
       console.error('[流式代理错误]', e.message);
+    } finally {
+      res.removeListener('close', cancelUpstream);
     }
     return;
   }

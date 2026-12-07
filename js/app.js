@@ -3,7 +3,7 @@
 
 // ===== 版本号 =====
 // 每次发布修改版本号，App 启动时显示在顶栏，点击可查看 CHANGELOG
-const APP_VERSION = '3.41.6';
+const APP_VERSION = '3.41.7';
 const APP_VERSION_DATE = '2026-12-07';
 // 暴露版本到全局：启动诊断横幅据此判断新包是否真的加载到了最新代码
 window.__qbVersion = APP_VERSION;
@@ -29,6 +29,13 @@ const DRAFT_KEY = '.meta/daily-draft.json';
 const THEME_UPGRADE_KEY = 'qingban-theme-upgrade-335';
 
 const CHANGELOG = [
+  {
+    ver: '3.41.7', date: '2026-12-07',
+    items: [
+      '习惯刷新可查看请求详情，显示实际输入、流式正文和接口提供的推理片段',
+      '记录发送、响应、核验和保存阶段，可回看本轮各次请求及超时位置'
+    ]
+  },
   {
     ver: '3.41.6', date: '2026-12-07',
     items: [
@@ -1539,7 +1546,9 @@ class App {
         }
         const retry = s.id === 'habitRefresh' && ['error', 'deferred'].includes(s.status) && !this._rolloverBgActive
           ? '<button class="btn" data-rollover-retry-habits type="button">继续补齐</button>' : '';
-        return `<div class="rollover-detail-row"><span class="rollover-detail-icon">${icon(s.status)}</span><div class="rollover-detail-body"><div>${escapeHtml(s.label)}</div>${sub}${retry}</div></div>`;
+        const trace = s.id === 'habitRefresh' && (s.status === 'running' || this._habitRequestTraces?.length)
+          ? '<button class="btn" data-habit-trace type="button">请求详情</button>' : '';
+        return `<div class="rollover-detail-row"><span class="rollover-detail-icon">${icon(s.status)}</span><div class="rollover-detail-body"><div>${escapeHtml(s.label)}</div>${sub}${trace}${retry}</div></div>`;
       })
       .join('');
     this._refreshHabitProgressDisplay();
@@ -1578,6 +1587,7 @@ class App {
       if (el) el.textContent = this._habitProgressText(rollover);
     }
     if (manual) this.updateProgress(this._habitProgressText(manual));
+    if (this._habitTraceOpen) this._queueHabitTraceRender();
 
     const waiting = rollover?.phase === 'waiting' || manual?.phase === 'waiting';
     if (waiting && !this._habitProgressTimer) {
@@ -1586,6 +1596,134 @@ class App {
       clearInterval(this._habitProgressTimer);
       this._habitProgressTimer = null;
     }
+  }
+
+  _recordHabitTrace(progress) {
+    const event = progress.trace;
+    const traces = this._habitRequestTraces ||= [];
+    if (event.type === 'request') {
+      traces.push({ ...event, date: progress.date, content: '', reasoning: '' });
+      if (traces.length > 16) traces.shift();
+    } else {
+      const trace = traces.at(-1);
+      if (!trace) return;
+      if (event.type === 'analysis') {
+        Object.assign(trace, { analysisStage: event.stage, analysisAt: event.at, analysisError: event.message });
+      } else if (trace.finishedAt) return;
+      switch (event.type) {
+        case 'sent':
+          trace.sentAt = event.at;
+          break;
+        case 'headers':
+          Object.assign(trace, { headersAt: event.at, status: event.status, requestId: event.requestId, buffered: event.buffered });
+          break;
+        case 'bytes':
+          trace.bytesAt = event.at;
+          break;
+        case 'output': {
+          const key = event.channel === 'reasoning' ? 'reasoning' : 'content';
+          const first = key === 'reasoning' ? 'reasoningAt' : 'contentAt';
+          trace[first] ??= event.at;
+          const limit = 65536;
+          if (trace[key].length <= limit) {
+            const joined = trace[key] + event.text;
+            trace[key] = joined.length > limit ? joined.slice(0, limit) + '\n…界面预览已到上限' : joined;
+          }
+          break;
+        }
+        case 'done':
+        case 'error':
+        case 'timeout':
+          Object.assign(trace, { finishedAt: event.at, result: event.type, stopReason: event.stopReason, usage: event.usage,
+            error: event.message });
+          break;
+      }
+    }
+    if (this._habitTraceOpen) this._queueHabitTraceRender();
+  }
+
+  _queueHabitTraceRender() {
+    if (this._habitTraceFrame) return;
+    this._habitTraceFrame = requestAnimationFrame(() => {
+      this._habitTraceFrame = null;
+      if (this._habitTraceOpen) this._renderHabitTrace();
+    });
+  }
+
+  _openHabitTrace() {
+    this._habitTraceOpen = true;
+    const traces = this._habitRequestTraces || [];
+    const last = traces.at(-1);
+    this._habitTraceSelection = last?.finishedAt
+      ? traces.slice().reverse().find(trace => trace.result === 'error' || trace.result === 'timeout' || trace.analysisError) || null : null;
+    document.getElementById('habitTraceOverlay').style.display = 'flex';
+    this._renderHabitTrace();
+  }
+
+  _habitTraceStage(trace) {
+    if (!trace.headersAt) return trace.transport === 'Android 原生流式' && !trace.sentAt
+      ? '正在连接并发送请求' : '等待 HTTP 响应头';
+    if (trace.status < 200 || trace.status >= 300) return `HTTP ${trace.status}`;
+    if (trace.contentAt) return '接收正文';
+    if (trace.reasoningAt) return '已收到推理片段，等待正文';
+    if (trace.buffered) return '等待整包正文';
+    if (trace.bytesAt) return '已收到响应数据，等待有效输出';
+    return '等待首批响应数据';
+  }
+
+  _renderHabitTrace() {
+    const traces = this._habitRequestTraces || [];
+    const trace = traces.includes(this._habitTraceSelection) ? this._habitTraceSelection : traces.at(-1);
+    const select = document.getElementById('habitTraceSelect');
+    const options = ['<option value="">跟随最新请求</option>', ...traces.map((request, index) => {
+      const date = request.date || '手动复核';
+      const outcome = request.analysisError ? '回复后失败' : request.analysisStage === 'saved' ? '已保存'
+        : { done: '已返回', error: '失败', timeout: '超时' }[request.result] || '进行中';
+      return `<option value="${index}">${escapeHtml(date)} · 第 ${index + 1} 次 · ${outcome}</option>`;
+    })].join('');
+    if (select.dataset.options !== options) {
+      select.innerHTML = options;
+      select.dataset.options = options;
+    }
+    select.value = trace && trace === this._habitTraceSelection ? String(traces.indexOf(trace)) : '';
+    const setText = (id, text) => {
+      const el = document.getElementById(id);
+      if (el.textContent !== text) el.textContent = text;
+    };
+    if (trace) {
+      const stage = this._habitTraceStage(trace);
+      const state = trace.result === 'done' ? '已收到完整回复'
+        : trace.result === 'timeout' ? `超时 · ${stage}`
+        : trace.result === 'error' ? `请求失败 · ${stage}` : stage;
+      const analysis = {
+        verify: '正在核验习惯证据', verifyError: '习惯证据核验失败', save: '正在保存习惯证据',
+        saved: '已核验并保存', skipped: '本批记录已由另一次结算处理', saveError: '保存习惯证据失败',
+      }[trace.analysisStage];
+      const route = [trace.model, trace.protocol, trace.transport, trace.buffered || trace.mode === 'buffered' ? '整包返回' : 'SSE 流式']
+        .filter(Boolean).join(' · ');
+      const active = trace.finishedAt ? state : `${state} · 已等 ${Math.max(0, Math.floor((Date.now() - trace.at) / 1000))} 秒`;
+      setText('habitTraceState', [active, analysis, route, trace.endpoint, trace.error || trace.analysisError].filter(Boolean).join('\n'));
+      const milestones = [
+        ['请求已发送', trace.sentAt], ['响应头', trace.headersAt], ['首批字节', trace.bytesAt],
+        ['首段推理', trace.reasoningAt], ['首段正文', trace.contentAt], ['网络结束', trace.finishedAt],
+        ['写入完成', trace.analysisStage === 'saved' && trace.analysisAt],
+      ].filter(([, at]) => at).map(([label, at]) => `${label} ${((at - trace.at) / 1000).toFixed(1)} 秒`);
+      const info = [
+        trace.status && `HTTP ${trace.status}`, trace.requestId && `请求 ID ${trace.requestId}`,
+        trace.stopReason && `结束原因 ${trace.stopReason}`,
+        trace.usage?.input != null && `输入 ${trace.usage.input} token`,
+        trace.usage?.output != null && `输出 ${trace.usage.output} token`,
+        trace.usage?.reasoning != null && `推理 ${trace.usage.reasoning} token`,
+      ].filter(Boolean);
+      setText('habitTraceTiming', [milestones.join(' · '), info.join(' · ')].filter(Boolean).join('\n'));
+    } else {
+      setText('habitTraceState', '等待发起模型请求');
+      setText('habitTraceTiming', '');
+    }
+    setText('habitTraceInput', trace?.input || '');
+    setText('habitTraceOutput', trace?.content || (trace?.finishedAt ? '本次没有收到正文' : '等待正文'));
+    document.getElementById('habitTraceReasoningBlock').hidden = !trace?.reasoning;
+    setText('habitTraceReasoning', trace?.reasoning || '');
   }
 
   // ===== 层1 · 晚间草稿预生成（22:00+ 静默生成当日摘要，跨天时秒过摘要步骤）=====
@@ -1822,6 +1960,8 @@ class App {
           incremental: true,
           forceRetry: retryHabits,
           onProgress: progress => {
+            if (progress.phase === 'scan') this._habitRequestTraces = [];
+            if (progress.phase === 'transport') { this._recordHabitTrace(progress); return; }
             this._rolloverHabitProgress = progress;
             this._updateRolloverStripText(['习惯总结', progress.date, HABIT_PROGRESS_STAGES[progress.phase]].filter(Boolean).join(' · '));
             this._refreshHabitProgressDisplay();
@@ -2897,6 +3037,7 @@ ${habits}
     // 跨天结算状态条 + 步骤明细弹窗
     document.getElementById('rolloverStrip').addEventListener('click', () => this._openRolloverDetail());
     document.getElementById('rolloverDetailList').addEventListener('click', e => {
+      if (e.target.closest('[data-habit-trace]')) this._openHabitTrace();
       if (e.target.closest('[data-rollover-retry-habits]') && !this._rolloverBgActive && this._rolloverPending) {
         this._resumeRolloverPending(this._rolloverPending, { retryHabits: true });
       }
@@ -2904,6 +3045,16 @@ ${habits}
     document.getElementById('closeRollover').addEventListener('click', () => this._closeRolloverDetail());
     document.getElementById('rolloverOverlay').addEventListener('click', (e) => {
       if (e.target.id === 'rolloverOverlay') this._closeRolloverDetail();
+    });
+    document.getElementById('manualHabitTrace').addEventListener('click', () => this._openHabitTrace());
+    document.getElementById('habitTraceSelect').addEventListener('change', e => {
+      this._habitTraceSelection = e.target.value === '' ? null : this._habitRequestTraces[Number(e.target.value)];
+      this._renderHabitTrace();
+    });
+    document.getElementById('habitTraceOverlay').addEventListener('click', e => {
+      if (e.target.id !== 'habitTraceOverlay' && e.target.id !== 'closeHabitTrace') return;
+      this._habitTraceOpen = false;
+      document.getElementById('habitTraceOverlay').style.display = 'none';
     });
 
     this._bindHealthPage();
@@ -4332,10 +4483,13 @@ ${habits}
 
     this.setProcessing(true);
     this.showProgress('正在刷新习惯总结', '读取近 21 天对话记录...');
+    document.getElementById('manualHabitTrace').hidden = false;
 
     try {
       const result = await this.profileLearner.refreshHabits(21, this.chatManager.currentDate, {
         onProgress: progress => {
+          if (progress.phase === 'scan') this._habitRequestTraces = [];
+          if (progress.phase === 'transport') { this._recordHabitTrace(progress); return; }
           this._manualHabitProgress = progress;
           this._refreshHabitProgressDisplay();
         },
@@ -4357,6 +4511,7 @@ ${habits}
     } finally {
       this._manualHabitProgress = null;
       this._refreshHabitProgressDisplay();
+      document.getElementById('manualHabitTrace').hidden = true;
       this.hideProgress();
       this.setProcessing(false);
     }

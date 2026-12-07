@@ -22,6 +22,7 @@ import com.getcapacitor.CapacitorWebView;
 public class MainActivity extends BridgeActivity {
   @Override
   public void onCreate(Bundle savedInstanceState) {
+    registerPlugin(HabitHttpPlugin.class);
     super.onCreate(savedInstanceState);
     View content = findViewById(android.R.id.content);
     CapacitorWebView web = content instanceof ViewGroup ? findWebView((ViewGroup) content) : null;

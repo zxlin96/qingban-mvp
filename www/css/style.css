@@ -3376,6 +3376,55 @@ html, body {
   word-break: normal;
   overflow-wrap: anywhere;
 }
+.habit-trace-panel {
+  padding: 14px 16px;
+  max-height: 70vh;
+  overflow-y: auto;
+}
+#habitTraceOverlay {
+  z-index: 11001;
+}
+.habit-trace-select {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.habit-trace-select select {
+  flex: 1;
+  min-width: 0;
+}
+.habit-trace-state,
+.habit-trace-timing {
+  margin: 8px 0;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.habit-trace-timing {
+  color: var(--muted);
+}
+.habit-trace-block {
+  margin-top: 10px;
+  background: var(--bg2);
+  border-radius: 8px;
+}
+.habit-trace-block summary {
+  padding: 7px 10px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.habit-trace-block pre {
+  margin: 0;
+  padding: 6px 10px 10px;
+  max-height: 30vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  font-size: 11px;
+}
 .rollover-detail-empty {
   padding: 12px;
   text-align: center;

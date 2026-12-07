@@ -715,6 +715,34 @@ try {
   </div>
 </div>
 
+<div class="file-viewer" id="habitTraceOverlay" style="display:none;">
+  <div class="modal" style="max-width:540px;">
+    <div class="modal-header">
+      <span class="title">习惯刷新请求详情</span>
+      <button class="btn" id="closeHabitTrace" type="button">关闭</button>
+    </div>
+    <div class="modal-body habit-trace-panel">
+      <label class="habit-trace-select">请求
+        <select class="settings-input" id="habitTraceSelect"></select>
+      </label>
+      <div id="habitTraceState" class="habit-trace-state"></div>
+      <div id="habitTraceTiming" class="habit-trace-timing"></div>
+      <details class="habit-trace-block">
+        <summary>请求输入</summary>
+        <pre id="habitTraceInput"></pre>
+      </details>
+      <details class="habit-trace-block" id="habitTraceReasoningBlock" hidden>
+        <summary>模型发送的推理片段</summary>
+        <pre id="habitTraceReasoning"></pre>
+      </details>
+      <details class="habit-trace-block" open>
+        <summary>正文输出</summary>
+        <pre id="habitTraceOutput"></pre>
+      </details>
+    </div>
+  </div>
+</div>
+
 <!-- Backup Modal (数据备份) -->
 <div class="file-viewer" id="backupOverlay" style="display:none;">
   <div class="modal" style="max-width:480px;">
@@ -878,6 +906,7 @@ try {
     <h2 class="task-progress-title" id="taskProgressTitle">处理中...</h2>
     <div class="task-progress-loader"></div>
     <div class="task-progress-status" id="taskProgressStatus"></div>
+    <button class="btn" id="manualHabitTrace" type="button" hidden>请求详情</button>
   </div>
 </div>
 
