@@ -3,7 +3,7 @@
 
 // ===== 版本号 =====
 // 每次发布修改版本号，App 启动时显示在顶栏，点击可查看 CHANGELOG
-const APP_VERSION = '3.41.7';
+const APP_VERSION = '3.41.9';
 const APP_VERSION_DATE = '2026-12-07';
 // 暴露版本到全局：启动诊断横幅据此判断新包是否真的加载到了最新代码
 window.__qbVersion = APP_VERSION;
@@ -29,6 +29,19 @@ const DRAFT_KEY = '.meta/daily-draft.json';
 const THEME_UPGRADE_KEY = 'qingban-theme-upgrade-335';
 
 const CHANGELOG = [
+  {
+    ver: '3.41.9', date: '2026-12-07',
+    items: [
+      '习惯刷新可选推理强度，自动适配供应商，也可为自定义接口手动指定参数格式',
+      '供应商拒绝推理参数时用默认档补试，请求详情记录发送值和补试原因'
+    ]
+  },
+  {
+    ver: '3.41.8', date: '2026-12-07',
+    items: [
+      'DeepSeek 官方、火山方舟 V4.1 Flash 和 OpenCode Go 的 DeepSeek V4.1 Flash 习惯刷新使用较轻的推理档位'
+    ]
+  },
   {
     ver: '3.41.7', date: '2026-12-07',
     items: [
@@ -1701,8 +1714,15 @@ class App {
       }[trace.analysisStage];
       const route = [trace.model, trace.protocol, trace.transport, trace.buffered || trace.mode === 'buffered' ? '整包返回' : 'SSE 流式']
         .filter(Boolean).join(' · ');
+      const reasoning = trace.reasoningConfig;
+      const requested = { low: '低', medium: '中等', high: '高' }[reasoning?.requested];
+      const effort = reasoning && [
+        requested && `推理设置 ${requested}`,
+        reasoning.sent != null ? `发送 ${reasoning.field}=${reasoning.sent}${typeof reasoning.sent === 'number' ? ' token' : ''}` : '推理使用供应商默认',
+        reasoning.fallback && '接口拒绝推理参数',
+      ].filter(Boolean).join(' · ');
       const active = trace.finishedAt ? state : `${state} · 已等 ${Math.max(0, Math.floor((Date.now() - trace.at) / 1000))} 秒`;
-      setText('habitTraceState', [active, analysis, route, trace.endpoint, trace.error || trace.analysisError].filter(Boolean).join('\n'));
+      setText('habitTraceState', [active, analysis, route, effort, trace.endpoint, trace.error || trace.analysisError].filter(Boolean).join('\n'));
       const milestones = [
         ['请求已发送', trace.sentAt], ['响应头', trace.headersAt], ['首批字节', trace.bytesAt],
         ['首段推理', trace.reasoningAt], ['首段正文', trace.contentAt], ['网络结束', trace.finishedAt],
@@ -5118,6 +5138,8 @@ updated: ${profile.startDate}
     document.getElementById('setMaxToolRounds').value = s.maxToolRounds || 5;
     document.getElementById('setMaxOutputTokens').value = s.maxOutputTokens || 32768;
     document.getElementById('setEffortLevel').value = s.effortLevel || 'max';
+    document.getElementById('setHabitReasoningEffort').value = s.habitReasoningEffort || 'medium';
+    document.getElementById('setHabitReasoningStyle').value = s.habitReasoningStyle || 'auto';
     document.getElementById('setHistoryDays').value = s.historyDays ?? 7;
     document.getElementById('setFileTruncate').value = s.fileTruncate || 800;
     document.getElementById('setApiFormat').value = s.apiFormat || '';
@@ -5140,6 +5162,8 @@ updated: ${profile.startDate}
       maxToolRounds: parseInt(document.getElementById('setMaxToolRounds').value) || 5,
       maxOutputTokens: parseInt(document.getElementById('setMaxOutputTokens').value) || 32768,
       effortLevel: document.getElementById('setEffortLevel').value || 'max',
+      habitReasoningEffort: document.getElementById('setHabitReasoningEffort').value || 'medium',
+      habitReasoningStyle: document.getElementById('setHabitReasoningStyle').value || 'auto',
       historyDays: parseInt(document.getElementById('setHistoryDays').value) ?? 7,
       fileTruncate: parseInt(document.getElementById('setFileTruncate').value) || 800,
       apiFormat: document.getElementById('setApiFormat').value || '',
@@ -5224,6 +5248,8 @@ updated: ${profile.startDate}
       maxOutputTokens: 32768,
       maxContextTokens: 1048576,
       effortLevel: 'max',
+      habitReasoningEffort: old.habitReasoningEffort || 'medium',
+      habitReasoningStyle: old.habitReasoningStyle || 'auto',
       historyDays: 7,
       fileTruncate: 800,
       apiFormat: apiFormat,

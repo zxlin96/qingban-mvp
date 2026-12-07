@@ -542,6 +542,26 @@ try {
             <option value="max" selected>max — 最高质量</option>
           </select>
         </div>
+        <div class="settings-row">
+          <label for="setHabitReasoningEffort">习惯刷新推理强度</label>
+          <select id="setHabitReasoningEffort" class="settings-input">
+            <option value="default">供应商默认</option>
+            <option value="low">低</option>
+            <option value="medium" selected>中等</option>
+            <option value="high">高</option>
+          </select>
+        </div>
+        <div class="settings-row">
+          <label for="setHabitReasoningStyle">习惯刷新推理参数</label>
+          <select id="setHabitReasoningStyle" class="settings-input">
+            <option value="auto" selected>自动</option>
+            <option value="openai">reasoning_effort</option>
+            <option value="anthropic">output_config.effort</option>
+            <option value="openrouter">reasoning.effort</option>
+            <option value="budget">思考 Token 预算</option>
+          </select>
+          <span class="settings-hint">自定义接口可手动选参数格式，接口明确拒绝时会用供应商默认档补试。</span>
+        </div>
       </div>
 
       <div class="settings-group">

@@ -7,6 +7,7 @@
 import { DietRecorder } from './diet-recorder.js';
 import { BODY_METRICS } from './body-metrics-schema.js';
 import { requestHabitHttp } from './habit-http.js';
+import { habitReasoning, isHabitReasoningRejected } from './habit-reasoning.js';
 
 const bodyReportFields = Object.entries(BODY_METRICS).map(([key, { label, unit, aliases }]) =>
   key + '=' + [label, ...(aliases ?? [])].join('/') + (unit ? '（' + unit + '）' : '')).join('、');
@@ -28,6 +29,7 @@ export class SparkLLM {
     const baseURL = (s.apiBaseURL || (cfg && cfg.baseURL) || '').replace(/\/$/, '');
     const apiFormat = s.apiFormat || (cfg && cfg.apiFormat) || 'openai';
     this.apkMode = !!(apiKey && apiKey !== 'your-coding-plan-api-key');
+    if (this.apiKey !== apiKey) this._rejectedHabitReasoning = null;
     this.apiKey = apiKey;
     // 直连（apkMode）才有 baseURL 的意义；无用户 Key 时一律走本地代理（v3.25.0 修复：
     // 此前用户只填 apiBaseURL 不填 Key，非流式调用会直接打到该地址并因无鉴权 401，
@@ -66,6 +68,38 @@ export class SparkLLM {
       if (!pathname || pathname === '/') return `${base}/v1/chat/completions`;
     } catch (_) { /* 非法 URL 按原拼接让请求层报错 */ }
     return `${base}/chat/completions`;
+  }
+
+  async _chatHabit(payload, { url, streamUrl = url, headers, format }, context) {
+    const baseURL = this.baseURL;
+    const settings = window.QINGBAN_SETTINGS || {};
+    const { params, requested, sent, field } = habitReasoning({
+      baseURL, format, model: payload.model || '', effort: settings.habitReasoningEffort, style: settings.habitReasoningStyle,
+      maxTokens: payload.max_completion_tokens ?? payload.max_tokens,
+    });
+    const { signal, requestTimeoutMs, onTrace } = context;
+    const deadline = requestTimeoutMs == null ? null : Date.now() + requestTimeoutMs;
+    const send = (body, reasoning) => {
+      signal?.throwIfAborted();
+      const timeoutMs = deadline === null ? undefined : Math.max(1, deadline - Date.now());
+      if (onTrace) return requestHabitHttp({ urls: { json: url, stream: streamUrl }, headers, payload: body,
+        format, model: body.model || null, signal, timeoutMs, onTrace, reasoning });
+      return format === 'anthropic'
+        ? this._request_anthropic(body, context.retries, timeoutMs, signal, true)
+        : this._request_openai(body, context.retries, timeoutMs, signal, !!baseURL);
+    };
+
+    if (!field) return send(payload, { requested });
+    const key = JSON.stringify([baseURL, format, payload.model, params]);
+    if (this._rejectedHabitReasoning === key) return send(payload, { requested, fallback: true });
+    try {
+      return await send({ ...payload, ...params }, { requested, sent, field });
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!isHabitReasoningRejected(error, params)) throw error;
+      this._rejectedHabitReasoning = key;
+      return send(payload, { requested, fallback: true });
+    }
   }
 
   async _postJson(url, headers, payload, signal, nativeTimeoutMs) {
@@ -110,14 +144,19 @@ export class SparkLLM {
           const text = resp.body;
           if (!resp.ok) {
             let msg = text;
-            try { const j = JSON.parse(text); msg = j.error?.message || j.message || text; } catch (_) {}
+            let parameter;
+            try {
+              const j = JSON.parse(text);
+              msg = j.error?.message || j.message || text;
+              parameter = j.error?.param || j.param;
+            } catch (_) {}
             if ((resp.status === 429 || resp.status >= 500) && attempt < retries) {
               const wait = Math.min(1000 * Math.pow(2, Math.min(attempt, 6)), 10000);
               console.warn(`[LLM] ${resp.status}，${wait}ms 后重试 (${attempt + 1}/${retries})`);
               await new Promise(r => setTimeout(r, wait));
               continue;
             }
-            throw Object.assign(new Error(`模型请求失败 (${resp.status}): ${String(msg).slice(0, 200)}`), { status: resp.status });
+            throw Object.assign(new Error(`模型请求失败 (${resp.status}): ${String(msg).slice(0, 200)}`), { status: resp.status, parameter });
           }
           return JSON.parse(text);
         } catch (e) {
@@ -163,14 +202,19 @@ export class SparkLLM {
           const text = resp.body;
           if (!resp.ok) {
             let msg = text;
-            try { const j = JSON.parse(text); msg = j.error?.message || j.message || text; } catch (_) {}
+            let parameter;
+            try {
+              const j = JSON.parse(text);
+              msg = j.error?.message || j.message || text;
+              parameter = j.error?.param || j.param;
+            } catch (_) {}
             if ((resp.status === 429 || resp.status >= 500) && attempt < retries) {
               const wait = Math.min(1000 * Math.pow(2, Math.min(attempt, 6)), 10000);
               console.warn(`[LLM] ${resp.status}，${wait}ms 后重试 (${attempt + 1}/${retries})`);
               await new Promise(r => setTimeout(r, wait));
               continue;
             }
-            throw Object.assign(new Error(`模型请求失败 (${resp.status}): ${String(msg).slice(0, 200)}`), { status: resp.status });
+            throw Object.assign(new Error(`模型请求失败 (${resp.status}): ${String(msg).slice(0, 200)}`), { status: resp.status, parameter });
           }
           return JSON.parse(text);
         } catch (e) {
@@ -469,12 +513,6 @@ export class SparkLLM {
     const habitRefresh = context?.task === 'habit_refresh';
     const timeoutMs = context?.requestTimeoutMs ?? imgTimeoutMs;
     const onTrace = habitRefresh && context.onTrace;
-    const tracedRequest = (payload, headers, json, stream = json, format = this.apiFormat) => requestHabitHttp({
-      urls: { json, stream }, headers, payload, format, model: this.apkMode ? modelName : null,
-      signal: context.signal, timeoutMs, onTrace,
-    });
-    // 只向 DeepSeek 官方 API 发送其扩展字段。其他兼容端点继续用通用请求。
-    const deepSeekHabit = habitRefresh && /^https:\/\/api\.deepseek\.com(?=\/|$)/i.test(this.baseURL);
     const maxTokens = context?.maxOutputTokens || settings.maxOutputTokens || window.QINGBAN_CONFIG?.maxOutputTokens || 8192;
 
     console.log(`[LLM] 使用模型: ${modelName} (图片: ${hasImages ? '是' : '否'}) 格式: ${this.apiFormat} 温度: ${temperature}`);
@@ -496,42 +534,38 @@ export class SparkLLM {
         max_tokens: maxTokens,
         system: system || undefined,
         messages: anthropicMessages,
-        temperature: temperature,
+        temperature: habitRefresh && /^https:\/\/api\.anthropic\.com(?=[:/]|$)/i.test(this.baseURL) ? undefined : temperature,
         tools: anthropicTools,
-        ...(deepSeekHabit && { thinking: { type: 'disabled' } }),
       };
-      if (onTrace) return tracedRequest(payload, this._anthropicHeaders(), `${this.baseURL}/v1/messages`);
-
-      try {
+      if (habitRefresh) {
+        data = await this._chatHabit(payload, { url: `${this.baseURL}/v1/messages`, headers: this._anthropicHeaders(),
+          format: 'anthropic' }, context);
+        if (onTrace) return data;
+      } else {
         emitSent();
-        data = await this._request_anthropic(payload, context?.retries, timeoutMs, context?.signal, habitRefresh);
-      } catch (e) {
-        throw e;
+        data = await this._request_anthropic(payload, context?.retries, timeoutMs, context?.signal);
       }
 
       return this._convertFromAnthropicResponse(data, modelName);
 
     } else if (this.apkMode) {
       // ===== OpenAI 格式（讯飞等） =====
+      const deepSeekHabit = habitRefresh && /^https:\/\/api\.deepseek\.com(?=[:/]|$)/i.test(this.baseURL);
+      const openAiReasoningModel = habitRefresh && /^https:\/\/api\.openai\.com(?=[:/]|$)/i.test(this.baseURL)
+        && /^(?:o[134]|gpt-[56])(?=[.-]|$)/i.test(modelName);
       const payload = {
         messages,
         tools: tools || undefined,
         model: modelName,
-        temperature: temperature,
-        max_tokens: maxTokens,
-        ...(deepSeekHabit && { thinking: { type: 'disabled' } }),
+        ...(openAiReasoningModel ? { max_completion_tokens: maxTokens } : { temperature, max_tokens: maxTokens }),
         ...(deepSeekHabit && !context.plainFormat && { response_format: { type: 'json_object' } }),
       };
-      if (onTrace) return tracedRequest(payload, this._openaiHeaders(), this._openaiChatUrl(), undefined, 'openai');
-
-      try {
+      if (habitRefresh) {
+        data = await this._chatHabit(payload, { url: this._openaiChatUrl(), headers: this._openaiHeaders(), format: 'openai' }, context);
+        if (onTrace) return data;
+      } else {
         emitSent();
-        data = await this._request_openai(payload, context?.retries, timeoutMs, context?.signal, habitRefresh);
-      } catch (e) {
-        if (!this.apkMode && e.message.includes('Failed to fetch')) {
-          throw new Error('无法连接后端代理,请先运行 `node server.js`');
-        }
-        throw e;
+        data = await this._request_openai(payload, context?.retries, timeoutMs, context?.signal);
       }
 
       const choice = data?.choices?.[0];
@@ -553,7 +587,8 @@ export class SparkLLM {
     } else {
       // ===== 开发模式（后端代理） =====
       const payload = { messages, tools: tools || undefined, max_tokens: context?.maxOutputTokens };
-      if (onTrace) return tracedRequest(payload, { 'Content-Type': 'application/json' }, this.endpoint, this.streamEndpoint, 'openai');
+      if (onTrace) return this._chatHabit(payload, { url: this.endpoint, streamUrl: this.streamEndpoint,
+        headers: { 'Content-Type': 'application/json' }, format: 'openai' }, context);
 
       try {
         emitSent();

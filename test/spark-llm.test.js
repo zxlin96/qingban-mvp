@@ -101,7 +101,7 @@ test('非流式调用在直连和本地代理保留模型的截断原因', async
   }
 });
 
-test('只给 DeepSeek 官方的习惯请求关闭思考和启用 JSON，补试可回到普通输出', async () => {
+test('DeepSeek 官方习惯请求将中等映射为低档，其他兼容端点按选用协议发送中等', async () => {
   const previousFetch = globalThis.fetch;
   const previousConfig = window.QINGBAN_CONFIG;
   const requests = [];
@@ -124,13 +124,101 @@ test('只给 DeepSeek 官方的习惯请求关闭思考和启用 JSON，补试�
     window.QINGBAN_CONFIG = previousConfig;
     globalThis.fetch = previousFetch;
   }
-  assert.deepEqual(requests[0].payload.thinking, { type: 'disabled' });
+  assert.deepEqual(requests[0].payload.thinking, { type: 'enabled' });
+  assert.equal(requests[0].payload.reasoning_effort, 'low');
   assert.deepEqual(requests[0].payload.response_format, { type: 'json_object' });
-  assert.deepEqual(requests[1].payload.thinking, { type: 'disabled' });
+  assert.equal(requests[1].payload.reasoning_effort, 'low');
   for (const { payload } of requests.slice(1)) assert.equal(payload.response_format, undefined);
-  assert.equal(requests[2].payload.thinking, undefined);
+  assert.equal(requests[2].payload.reasoning_effort, undefined);
+  assert.equal(requests[3].payload.reasoning_effort, 'medium');
   assert.equal(requests[3].payload.thinking, undefined);
-  assert.deepEqual(requests[4].payload.thinking, { type: 'disabled' });
+  assert.deepEqual(requests[4].payload.thinking, { type: 'adaptive' });
+  assert.deepEqual(requests[4].payload.output_config, { effort: 'low' });
+});
+
+test('习惯刷新的流式请求使用各供应商的字段和档位', async (t) => {
+  const previousConfig = window.QINGBAN_CONFIG;
+  const previousSettings = window.QINGBAN_SETTINGS;
+  let sent;
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    sent = JSON.parse(options.body);
+    return Response.json({ choices: [{ message: { content: '{}' } }], content: [{ type: 'text', text: '{}' }] });
+  });
+  const cases = [
+    ['https://ark.cn-beijing.volces.com/api/coding/v3', 'openai', 'deepseek-v4.1-flash', 'reasoning_effort', 'low'],
+    ['https://ark.cn-beijing.volces.com/api/coding', 'anthropic', 'deepseek-v4.1-flash', 'output_config.effort', 'low'],
+    ['https://ark.cn-beijing.volces.com/api/v3', 'openai', 'deepseek-v4-1-flash-261017', 'reasoning_effort', 'low'],
+    ['https://ark.cn-beijing.volces.com/api/coding/v3', 'openai', 'other-model', 'reasoning_effort', 'medium'],
+    ['https://opencode.ai/zen/go/v1', 'openai', 'deepseek-flash', 'reasoning_effort', 'low'],
+    ['https://opencode.ai/inference/go/openai/v1', 'openai', 'deepseek-v4.1-flash', 'reasoning_effort', 'low'],
+    ['https://api-inference.modelscope.cn/v1', 'openai', 'deepseek-ai/DeepSeek-V4.1-Flash-1017', 'reasoning_effort', 'low'],
+    ['https://api.moonshot.cn/v1', 'openai', 'kimi-k3.1-pro', 'reasoning_effort', 'low'],
+    ['https://api.kimi.com/coding', 'anthropic', 'k3', 'output_config.effort', 'low'],
+    ['https://api.anthropic.com', 'anthropic', 'claude-sonnet-5', 'output_config.effort', 'medium'],
+    ['https://openrouter.ai/api/v1', 'openai', 'openai/gpt-5.5', 'reasoning.effort', 'medium'],
+    ['https://api.openai.com/v1', 'openai', 'gpt-5.5', 'reasoning_effort', 'medium'],
+    ['https://dashscope.aliyuncs.com/compatible-mode/v1', 'openai', 'qwen4-max', 'thinking_budget', 8192],
+  ];
+  try {
+    const service = new SparkLLM();
+    for (const [baseURL, apiFormat, chatModel, field, effort] of cases) {
+      window.QINGBAN_CONFIG = { ...previousConfig, baseURL, apiFormat };
+      window.QINGBAN_SETTINGS = { ...previousSettings, chatModel };
+      let traced;
+      await service.chat(TEXT_MESSAGES, null, { task: 'habit_refresh', maxOutputTokens: 65535, requestTimeoutMs: 1000,
+        onTrace: event => { if (event.type === 'request') traced = event; },
+      });
+      const label = `${baseURL} ${chatModel}`;
+      assert.equal(field.split('.').reduce((obj, key) => obj?.[key], sent), effort, label);
+      assert.equal(sent.thinking?.type, effort === 'low' && baseURL.includes('.volces.com')
+        ? (apiFormat === 'anthropic' ? 'adaptive' : 'enabled') : undefined, label);
+      assert.equal(sent.max_tokens ?? sent.max_completion_tokens, 65535, label);
+      assert.equal(sent.stream, true, label);
+      assert.deepEqual(JSON.parse(traced.input), sent, label);
+      assert.deepEqual(traced.reasoningConfig, { requested: 'medium', sent: effort, field }, label);
+    }
+  } finally {
+    window.QINGBAN_CONFIG = previousConfig;
+    window.QINGBAN_SETTINGS = previousSettings;
+  }
+});
+
+test('推理参数被接口拒绝后用默认档补试，同一连接记住结果，限流等其他错误不补试', async (t) => {
+  const saved = window.QINGBAN_SETTINGS;
+  const calls = [];
+  const traces = [];
+  let error;
+  const context = { task: 'habit_refresh', requestTimeoutMs: 1000,
+    onTrace: event => { if (event.type === 'request') traces.push(event.reasoningConfig); },
+  };
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const payload = JSON.parse(options.body);
+    calls.push(payload);
+    if (error) return Response.json({ error: { message: error.message } }, { status: error.status });
+    if (payload.reasoning?.effort) return Response.json({ error: { message: 'Unknown argument', param: 'reasoning.effort' } }, { status: 400 });
+    return Response.json({ choices: [{ message: { content: '{}' } }] });
+  });
+  try {
+    window.QINGBAN_SETTINGS = { ...saved, habitReasoningStyle: 'openrouter', habitReasoningEffort: 'high' };
+    const service = new SparkLLM();
+    await service.chat(TEXT_MESSAGES, null, context);
+    await service.chat(TEXT_MESSAGES, null, context);
+    assert.deepEqual(calls.map(payload => payload.reasoning), [{ effort: 'high' }, undefined, undefined]);
+    assert.deepEqual(traces.at(-1), { requested: 'high', fallback: true });
+
+    window.QINGBAN_SETTINGS.habitReasoningEffort = 'default';
+    await service.chat(TEXT_MESSAGES, null, context);
+    assert.deepEqual(traces.at(-1), { requested: 'default' });
+
+    window.QINGBAN_SETTINGS.habitReasoningEffort = 'low';
+    for (error of [{ status: 429, message: 'reasoning quota exceeded' }, { status: 400, message: 'max_tokens exceed limit' }]) {
+      const count = calls.length;
+      await assert.rejects(service.chat(TEXT_MESSAGES, null, context), e => e.status === error.status);
+      assert.equal(calls.length, count + 1);
+    }
+  } finally {
+    window.QINGBAN_SETTINGS = saved;
+  }
 });
 
 test('Android 习惯刷新把超时交给原生请求并回传 HTTP 状态', async () => {

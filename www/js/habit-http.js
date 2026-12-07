@@ -104,7 +104,7 @@ function streamUnsupported(error) {
     && /unsupported|not supported|not allowed|disabled|must be false|不支持|不允许/i.test(message);
 }
 
-export async function requestHabitHttp({ urls, headers, payload, format, model, signal, timeoutMs, onTrace }) {
+export async function requestHabitHttp({ urls, headers, payload, format, model, signal, timeoutMs = 180000, onTrace, reasoning }) {
   const capacitor = globalThis.window?.Capacitor;
   const native = /^https?:\/\//i.test(urls.json) && capacitor?.getPlatform?.() === 'android' && capacitor.Plugins;
   const transport = native?.HabitHttp ? 'Android 原生流式'
@@ -120,6 +120,7 @@ export async function requestHabitHttp({ urls, headers, payload, format, model, 
     const url = stream ? urls.stream : urls.json;
     const input = { ...payload, stream };
     trace('request', { endpoint: safeAddress(url), protocol: format, mode: stream ? 'stream' : 'buffered', model, transport,
+      reasoningConfig: reasoning,
       input: JSON.stringify(input, null, 2) });
     let status;
     let isSse = false;
@@ -193,11 +194,13 @@ export async function requestHabitHttp({ urls, headers, payload, format, model, 
       signal?.throwIfAborted();
       if (status < 200 || status >= 300) {
         let message = buffered;
+        let parameter;
         try {
           const response = JSON.parse(buffered);
           message = response.error?.message || response.message || response.body || buffered;
+          parameter = response.error?.param || response.param;
         } catch (_) {}
-        throw Object.assign(new Error(`模型请求失败 (${status}): ${errorText(message)}`), { status });
+        throw Object.assign(new Error(`模型请求失败 (${status}): ${errorText(message)}`), { status, parameter });
       }
       if (isSse) {
         if (!endSeen) {
