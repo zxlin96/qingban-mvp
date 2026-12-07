@@ -2,6 +2,9 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { installWindowStub, mockFm } from './helpers.mjs';
+import { HabitManager } from '../js/habit-manager.js';
+import { ProfileLearner } from '../js/profile-learner.js';
+import { LEARNED_HABITS_PATH, mergeHabitObservations, readHabitArchive, renderHabitArchive } from '../js/learned-habits.js';
 
 installWindowStub({}, {});
 const { LLMService } = await import('../js/llm-service.js');
@@ -47,10 +50,10 @@ describe('固定前缀缓存失效（回归：v3.3.0 KV Cache）', () => {
     await svc.executeTool(toolCall('write_file', { path: 'PROFILE.md', content: '男，30岁' }, 'w2'));
     assert.equal(svc._prefixCacheValid, true, 'PROFILE.md 已是动态注入，不应失效前缀缓存');
 
-    await svc.executeTool(toolCall('write_file', { path: 'rules/learned-habits.md', content: '习惯' }, 'w3'));
+    await svc.executeTool(toolCall('write_file', { path: 'rules/allergies.md', content: '花生' }, 'w3'));
     assert.equal(svc._prefixCacheValid, false, '固定文件（rules/）必须失效前缀缓存');
     assert.equal(svc._cachedPrefix, null);
-    assert.ok(fm.files.get('rules/learned-habits.md') === '习惯');
+    assert.equal(await fm.readFile('rules/allergies.md'), '花生');
   });
 
   test('append_file 同样触发失效', async () => {
@@ -88,6 +91,61 @@ describe('固定前缀缓存失效（回归：v3.3.0 KV Cache）', () => {
     assert.ok(prefix.includes('# 食物种类（固定注入）'));
     assert.ok(prefix.includes('包子'), '食物种类内容必须进入固定前缀');
   });
+});
+
+test('聊天可立即确认、更改、停止和撤回习惯，摘要重放不恢复已撤回条目', async () => {
+  const { fm, svc } = newSvc();
+  const section = '运动规律';
+  const update = async (action, topic, quote, date, previousTopic, userText = quote) => JSON.parse((await svc.executeTool(
+    toolCall('update_learned_habit', { action, section, topic, quote, previousTopic }),
+    { preferenceSource: { userText, date } },
+  )).content);
+  assert.equal((await update('confirm', '饭后散步', '我每天饭后散步', '2026-09-20')).success, true);
+  assert.match(await svc.buildSystemPrompt({ currentDate: '2026-11-01' }), /饭后散步.*已确认/);
+  assert.equal((await update('confirm', '早上散步', '我不再饭后散步，改成早上散步', '2026-11-02', '饭后散步')).success, true);
+  const archive = await fm.readFile(LEARNED_HABITS_PATH);
+  assert.match(archive, /改为早上散步：饭后散步/);
+  assert.equal((await update('forget', '早上散步', '请忘掉晚饭吃面', '2026-11-03')).success, false);
+  assert.equal((await update('stop', '早上散步', '我已经不散步了', '2026-11-03')).success, true);
+  assert.match(await fm.readFile(LEARNED_HABITS_PATH), /已停止/);
+  assert.doesNotMatch(await svc.buildSystemPrompt({ currentDate: '2026-11-03' }), /早上散步/);
+  assert.equal((await update('forget', '早上散步', '请忘掉早上散步', '2026-11-04')).success, true);
+  const forgotten = await fm.readFile(LEARNED_HABITS_PATH);
+  assert.doesNotMatch(forgotten, /早上散步|饭后散步/);
+  const state = readHabitArchive(forgotten);
+  const replay = ['饭后散步', '早上散步'].map(topic => ({ section, topic, date: '2026-11-01', quote: '历史对话' }));
+  assert.equal(mergeHabitObservations(state, replay), 0);
+  for (const tool of ['write_file', 'append_file']) {
+    assert.match((await svc.executeTool(toolCall(tool, { path: LEARNED_HABITS_PATH, content: '旧档案' }))).content, /update_learned_habit/);
+  }
+  assert.equal(await fm.readFile(LEARNED_HABITS_PATH), forgotten);
+});
+
+test('聊天、打卡问候和推荐只收到记账日的有效习惯，按需查看可见旧习惯', async () => {
+  const { fm, svc } = newSvc();
+  const state = readHabitArchive();
+  const section = '运动规律';
+  for (const date of ['2026-10-01', '2026-10-02', '2026-11-01', '2026-11-02']) {
+    const topic = date.startsWith('2026-10') ? '饭后散步' : '早上拉伸';
+    mergeHabitObservations(state, [{ section, topic, date, quote: topic }]);
+  }
+  await fm.writeFile(LEARNED_HABITS_PATH, renderHabitArchive(state, '2026-10-03'));
+  const date = '2026-11-05';
+  const prompt = await svc.buildSystemPrompt({ currentDate: date });
+  assert.match(prompt, /早上拉伸/);
+  assert.doesNotMatch(prompt, /饭后散步/);
+  const llm = {
+    async chat(messages) {
+      assert.match(messages[1].content, /早上拉伸/);
+      assert.doesNotMatch(messages[1].content, /饭后散步/);
+      return { content: '[]' };
+    },
+  };
+  assert.equal(await new ProfileLearner(fm, llm).generateHabitCheckin(date), '[]');
+  assert.deepEqual(await new HabitManager(fm).suggestHabitsFromProfile(llm, date), []);
+  const read = await svc.executeTool(toolCall('read_file', { path: LEARNED_HABITS_PATH }), { currentDate: date });
+  assert.match(read.content, /饭后散步.*近期未观察到/);
+  assert.doesNotMatch(read.content, /habitState/);
 });
 
 describe('响应缓存（LRU + TTL）', () => {

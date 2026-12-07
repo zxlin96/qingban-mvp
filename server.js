@@ -158,6 +158,9 @@ const server = http.createServer(async (req, res) => {
 
   // 聊天代理
   if (req.url === '/api/chat' && req.method === 'POST') {
+    const controller = new AbortController();
+    const cancelUpstream = () => controller.abort();
+    res.once('close', cancelUpstream);
     try {
       const raw = await readBody(req);
       const payload = JSON.parse(raw);
@@ -172,7 +175,8 @@ const server = http.createServer(async (req, res) => {
           'Authorization': `Bearer ${XF_API_KEY}`,
           'Content-Type': 'application/json'
         },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        signal: controller.signal
       });
 
       const text = await upstream.text();
@@ -186,9 +190,12 @@ const server = http.createServer(async (req, res) => {
       res.end(text);
       console.log(`[OK ${new Date().toLocaleTimeString('zh-CN')}] msgs=${payload.messages.length} tools=${payload.tools?.length || 0}`);
     } catch (e) {
+      if (controller.signal.aborted || res.destroyed) return;
       res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ error: true, message: '代理请求失败: ' + e.message }));
       console.error('[代理错误]', e.message);
+    } finally {
+      res.removeListener('close', cancelUpstream);
     }
     return;
   }

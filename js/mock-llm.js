@@ -21,6 +21,7 @@ export class MockLLM {
 
   // 主入口 — 模拟 LLM API 调用
   async chat(messages, tools, context) {
+    if (context?.task === 'habit_refresh') return { role: 'assistant', content: '{"observations":[]}' };
     await this._delay(600 + Math.random() * 800);
 
     const lastMsg = messages[messages.length - 1];

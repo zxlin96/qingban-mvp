@@ -37,7 +37,7 @@ const DEFAULT_SETTINGS = {
   settlement: {                   // 每日结算步骤开关（凌晨跨天时按此跳过被关闭的步骤）
     dailySummary: true,           // 保存昨日对话摘要（chat/{昨日}.md）
     integrityCheck: true,         // 数据完整性检查（LLM 审查遗漏）
-    habitRefresh: true,           // 刷新习惯总结（近 21 天分析）
+    habitRefresh: true,           // 增量刷新习惯总结
     habitReport: true,            // 保存昨日打卡记录（habits/{昨日}.md）
     weeklyHabitSummary: true,     // 周度习惯总结（每 7 天）
     memorySnapshot: true,         // 记忆文件自动快照（滚动保留 7 份）

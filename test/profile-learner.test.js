@@ -1,62 +1,170 @@
-// profile-learner.test.js — 21 天分析降频策略（v3.12.0）
-import { test, describe } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mockFm } from './helpers.mjs';
+import { installWindowStub, mockFm } from './helpers.mjs';
 import { ProfileLearner } from '../js/profile-learner.js';
+import { BackupManager } from '../js/backup-manager.js';
+import { estimateTokens } from '../js/context-budget.js';
+import { activeHabitContext, LEARNED_HABITS_PATH, readHabitArchive } from '../js/learned-habits.js';
 
-function newPL(files = {}) {
+installWindowStub();
+const topic = '饭后散步';
+const evidence = '我吃完午饭在楼下散步了';
+const legacy = '# AI 学习到的用户习惯\n\n## 运动规律\n- 饭后散步\n\n## 生活作息\n- 工作日早起\n  旧档案也提到了早班。\n\n## 更新日志\n- 保留首次导入记录\n';
+const run = (learner, date, options) => learner.refreshHabits(21, date, { incremental: true, ...options });
+
+function learnerWith(files, answer = () => []) {
   const fm = mockFm(files);
-  return { fm, pl: new ProfileLearner(fm, {}, null) };
+  const calls = [];
+  const llm = {
+    async chat(messages, tools, context) {
+      assert.equal(tools, null);
+      assert.equal(context.retries, 0);
+      const { records, candidates } = JSON.parse(messages[1].content);
+      calls.push({ records, candidates, context, tokens: messages.reduce((sum, msg) => sum + estimateTokens(msg.content), 0) });
+      return { content: JSON.stringify({ observations: await answer(records, candidates, context) }) };
+    },
+  };
+  return { fm, calls, learner: new ProfileLearner(fm, llm) };
 }
 
-describe('21 天分析降频（shouldSkipRefresh）', () => {
-  test('无状态（首次运行）→ 不跳过', async () => {
-    const { pl } = newPL();
-    assert.deepEqual(await pl.shouldSkipRefresh('2026-09-27'), { skip: false, reason: 'first_run' });
+test('首次忽略旧结算日期，先补最早三天，后续补积压并恢复两天降频', async () => {
+  const { fm, learner, calls } = learnerWith({
+    '.meta/habits-refresh.json': '{"lastRefreshDate":"2026-12-06"}',
+    'chat/2026-11-15.md': '超过首次观察范围',
+    'archive/chat/2026-12-01.md': evidence.repeat(80),
+    'chat/2026-12-02.md': '正式摘要，' + evidence.repeat(80),
+    'archive/chat/2026-12-02.md': '重复旧副本',
+    'chat/2026-12-03.md': evidence.repeat(80),
+    'chat/2026-12-04.md': evidence,
+    'chat/2026-12-06.md': evidence,
+    'chat/2026-12-09.md': '未来记录',
   });
 
-  test('距上次刷新不足 2 天 → 跳过（即使有新摘要）', async () => {
-    const { pl } = newPL({
-      '.meta/habits-refresh.json': JSON.stringify({ lastRefreshDate: '2026-09-26' }),
-      'chat/2026-09-27.md': '摘要',
-    });
-    const r = await pl.shouldSkipRefresh('2026-09-27');
-    assert.equal(r.skip, true);
-    assert.ok(r.reason.includes('1 天'));
-  });
+  const first = await run(learner, '2026-12-06');
+  assert.equal(first.remainingDays, 2);
+  assert.deepEqual(calls[0].records.map(record => record.date), ['2026-12-01', '2026-12-02', '2026-12-03']);
+  assert.match(calls[0].records[1].text, /^正式摘要/);
+  assert.ok(calls[0].tokens <= 6000);
+  assert.equal(readHabitArchive(await fm.readFile(LEARNED_HABITS_PATH)).processedThrough, '2026-12-03');
+  assert.equal((await run(learner, '2026-12-06')).skipped, true);
+  assert.equal((await run(learner, '2026-12-07')).remainingDays, 0);
+  assert.deepEqual(calls[1].records.map(record => record.date), ['2026-12-04', '2026-12-06']);
 
-  test('隔天且有新对话摘要 → 不跳过（该跑）', async () => {
-    const { pl } = newPL({
-      '.meta/habits-refresh.json': JSON.stringify({ lastRefreshDate: '2026-09-25' }),
-      'chat/2026-09-26.md': '摘要',
-      'chat/2026-09-27.md': '摘要',
-    });
-    assert.deepEqual(await pl.shouldSkipRefresh('2026-09-27'), { skip: false, reason: 'ok' });
-  });
+  fm.files.set('chat/2026-12-08.md', evidence);
+  assert.equal((await run(learner, '2026-12-08')).skipped, true);
+  assert.equal((await run(learner, '2026-12-09')).daysAnalyzed, 2);
+  assert.equal((await run(learner, '2026-12-11')).summary, '无新对话摘要');
+  assert.equal(calls.length, 3);
+});
 
-  test('隔天但期间无新摘要 → 跳过（不烧无用 API）', async () => {
-    const { pl } = newPL({
-      '.meta/habits-refresh.json': JSON.stringify({ lastRefreshDate: '2026-09-25' }),
-      'chat/2026-09-24.md': '旧摘要',
-    });
-    const r = await pl.shouldSkipRefresh('2026-09-27');
-    assert.equal(r.skip, true);
-    assert.ok(r.reason.includes('无新'));
-  });
+test('证据按不同日期去重，旧习惯可休眠并凭新证据恢复', async () => {
+  const { fm, learner } = learnerWith({
+    [LEARNED_HABITS_PATH]: legacy,
+    'chat/2026-11-04.md': evidence,
+    'chat/2026-11-05.md': evidence,
+  }, (records, candidates) => records.filter(record => record.text.includes(evidence)).flatMap(record => {
+    const observation = { section: '运动规律', topic, id: candidates.find(item => item.topic === topic)?.id, date: record.date, quote: evidence };
+    return [observation, observation];
+  }));
+  await run(learner, '2026-11-04');
+  let content = await fm.readFile(LEARNED_HABITS_PATH);
+  assert.doesNotMatch(activeHabitContext(content, '2026-11-04'), /饭后散步/);
+  assert.match(content, /旧档案也提到了早班/);
+  assert.match(content, /待核实/);
 
-  test('状态文件损坏 → 不跳过（宁可多跑不漏跑）', async () => {
-    const { pl } = newPL({ '.meta/habits-refresh.json': '{broken json' });
-    assert.equal((await pl.shouldSkipRefresh('2026-09-27')).skip, false);
-  });
+  await run(learner, '2026-11-06');
+  content = await fm.readFile(LEARNED_HABITS_PATH);
+  assert.match(activeHabitContext(content, '2026-11-06'), /饭后散步.*活跃/);
+  assert.doesNotMatch(activeHabitContext(content, '2026-11-27'), /饭后散步/);
+  assert.match(content, /2026-11-05 对话依据：我吃完午饭在楼下散步了/);
+  assert.equal(readHabitArchive(content).entries[0].evidence.length, 2);
 
-  test('markRefreshed 记录状态，决定下一次是否跳过', async () => {
-    const { fm, pl } = newPL();
-    await pl.markRefreshed('2026-09-27');
-    const state = JSON.parse(fm.files.get('.meta/habits-refresh.json'));
-    assert.equal(state.lastRefreshDate, '2026-09-27');
-    assert.ok((await pl.shouldSkipRefresh('2026-09-27')).skip, '同日再结算 → 跳过');
-    assert.equal((await pl.shouldSkipRefresh('2026-09-29')).skip, true, '次日无新摘要 → 跳过');
-    fm.files.set('chat/2026-09-29.md', '新摘要');
-    assert.equal((await pl.shouldSkipRefresh('2026-09-29')).skip, false, '次日有新摘要 → 该跑');
+  fm.files.set('chat/2026-12-07.md', evidence);
+  await run(learner, '2026-12-07');
+  content = await fm.readFile(LEARNED_HABITS_PATH);
+  assert.match(activeHabitContext(content, '2026-12-07'), /饭后散步.*活跃/);
+  assert.equal(readHabitArchive(content).entries[0].evidence.length, 3);
+});
+
+test('手动复核覆盖近 21 天，只合并有原文依据的增量', async () => {
+  const { fm, learner, calls } = learnerWith({
+    [LEARNED_HABITS_PATH]: legacy,
+    'chat/2026-11-16.md': '界外',
+    'chat/2026-11-17.md': evidence,
+    'chat/2026-12-07.md': '## 用户\n' + evidence + '\n[图片识别] 一张图片\n\n## 轻伴\n你可以试试在早上跑步',
+  }, records => records.map(record => ({ section: '运动规律', topic, quote: evidence, date: record.date })));
+  const result = await learner.refreshHabits(21, '2026-12-07');
+  assert.equal(result.changes, 2);
+  assert.deepEqual(calls[0].records.map(record => record.date), ['2026-11-17', '2026-12-07']);
+  assert.equal(calls[0].records[1].text, evidence);
+  const state = readHabitArchive(await fm.readFile(LEARNED_HABITS_PATH));
+  assert.equal(state.processedThrough, null);
+  assert.ok(state.entries.some(entry => entry.topic.includes('工作日早起')));
+});
+
+test('无效证据和模型失败都保留档案及待处理日期，重试能读到同一批', async () => {
+  const { fm, learner, calls } = learnerWith({
+    [LEARNED_HABITS_PATH]: legacy, 'chat/2026-12-06.md': evidence,
+  }, (_records, _known, _context) => {
+    if (calls.length === 1) return [{ section: '运动规律', topic, quote: '杜撰的内容', date: '2026-12-06' }];
+    if (calls.length === 2) throw new Error('限流');
+    return [];
   });
+  assert.equal((await run(learner, '2026-12-06')).success, false);
+  assert.equal((await run(learner, '2026-12-06')).success, false);
+  assert.equal(await fm.readFile(LEARNED_HABITS_PATH), legacy);
+  assert.equal((await run(learner, '2026-12-06')).success, true);
+  assert.deepEqual(calls.map(call => call.records[0].date), Array(3).fill('2026-12-06'));
+  assert.equal(readHabitArchive(await fm.readFile(LEARNED_HABITS_PATH)).processedThrough, '2026-12-06');
+});
+
+test('拒绝计划和未完成行为作证，期间修改摘要会中止提交', async () => {
+  const path = 'chat/2026-12-06.md';
+  const { fm, learner, calls } = learnerWith({
+    [LEARNED_HABITS_PATH]: legacy, [path]: '我计划饭后散步。后来没去散步。',
+  }, records => {
+    if (calls.length === 1) fm.files.set(path, '我计划饭后散步。后来没去散步。用户补了一条消息。');
+    return [{ section: '运动规律', topic, quote: '饭后散步', date: records[0].date }];
+  });
+  const failed = await run(learner, '2026-12-06');
+  assert.equal(failed.success, false);
+  assert.match(failed.summary, /对话摘要已变更/);
+  assert.equal(await fm.readFile(LEARNED_HABITS_PATH), legacy);
+  const result = await run(learner, '2026-12-06');
+  assert.equal(result.changes, 0);
+  assert.equal(readHabitArchive(await fm.readFile(LEARNED_HABITS_PATH)).processedThrough, '2026-12-06');
+});
+
+test('超时取消请求，忽略迟到结果并允许下次处理', async () => {
+  let resolveSlow;
+  const { fm, learner, calls } = learnerWith({
+    [LEARNED_HABITS_PATH]: legacy, 'chat/2026-12-06.md': evidence,
+  }, () => calls.length === 1 ? new Promise(resolve => { resolveSlow = resolve; }) : []);
+  const timedOut = await run(learner, '2026-12-06', { timeoutMs: 25 });
+  assert.equal(timedOut.success, false);
+  assert.match(timedOut.summary, /超时/);
+  assert.equal(calls[0].context.signal.aborted, true);
+  assert.equal(await fm.readFile(LEARNED_HABITS_PATH), legacy);
+
+  assert.equal((await run(learner, '2026-12-06')).success, true);
+  const current = await fm.readFile(LEARNED_HABITS_PATH);
+  resolveSlow([{ section: '运动规律', topic, quote: evidence, date: '2026-12-06' }]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(await fm.readFile(LEARNED_HABITS_PATH), current);
+});
+
+test('可导入旧备份并在新备份里一起带走旧条目和结算进度', async () => {
+  const oldBackup = await new BackupManager(mockFm({ [LEARNED_HABITS_PATH]: legacy })).buildBackupJson();
+  const { fm, learner } = learnerWith({});
+  const manager = new BackupManager(fm);
+  await manager.importBackup(oldBackup);
+  fm.files.set('chat/2026-12-07.md', evidence);
+  await run(learner, '2026-12-07');
+
+  const restored = mockFm();
+  await new BackupManager(restored).importBackup(await manager.buildBackupJson());
+  const state = readHabitArchive(await restored.readFile(LEARNED_HABITS_PATH));
+  assert.equal(state.processedThrough, '2026-12-07');
+  assert.ok(state.entries.some(entry => entry.topic === topic && entry.legacy));
+  assert.ok(state.legacyNotes.includes('- 保留首次导入记录'));
 });

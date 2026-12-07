@@ -2,6 +2,8 @@
 // 习惯打卡管理模块 — 习惯定义、打卡记录、统计计算、AI 推荐
 // 存储：IndexedDB（.meta/habits.json + .meta/habit-checkins.json + .meta/habit-makeup.json）
 
+import { activeHabitContext, LEARNED_HABITS_PATH } from './learned-habits.js';
+
 // streak 里程碑（打卡后达到任一节点触发庆祝，v3.21.0 激励系统）
 const STREAK_MILESTONES = [7, 21, 50, 100];
 
@@ -324,10 +326,10 @@ export class HabitManager {
 
   // ===== AI 推荐习惯生成 =====
 
-  async suggestHabitsFromProfile(llm) {
+  async suggestHabitsFromProfile(llm, date = this._getToday()) {
     if (!llm || !llm.chat) return this._fallbackSuggestions();
 
-    const profile = await this.fm.readFile('rules/learned-habits.md');
+    const profile = activeHabitContext(await this.fm.readFile(LEARNED_HABITS_PATH), date);
     const existingHabits = await this.getHabits();
     const existingNames = existingHabits.map(h => h.name);
 

@@ -311,11 +311,11 @@ export class ChatManager {
     const summary = await this.saveDailySummary(llm);
     if (summary) onSummarySaved?.(summary);
 
-    // 保存完摘要后，刷新习惯档案（基于近 21 天对话摘要全量分析）
+    // 保存完摘要后，合并新增的习惯观察。
     if (profileLearner) {
       try {
-        const result = await profileLearner.refreshHabits(21, this.currentDate);
-        this._lastLearnResult = result;
+        const result = await profileLearner.refreshHabits(21, this.currentDate, { incremental: true });
+        this._lastLearnResult = 'learned' in result ? result : { ...result, learned: result.success && result.changes > 0 };
         console.log('[advanceDay] 习惯刷新:', result.summary);
       } catch (err) {
         console.error('[ProfileLearner] 习惯刷新失败:', err.message);

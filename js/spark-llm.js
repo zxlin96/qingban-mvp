@@ -59,12 +59,15 @@ export class SparkLLM {
   }
 
   // 统一的 HTTP 请求 — 带重试机制与整体超时保护
-  async _request_openai(payload, retries, timeoutMs) {
+  async _request_openai(payload, retries, timeoutMs, signal) {
     const s = (typeof window !== 'undefined' && window.QINGBAN_SETTINGS) || {};
     if (retries === undefined) retries = s.retryCount ?? 30;
     if (timeoutMs === undefined) timeoutMs = (s.requestTimeout || 120) * 1000;
     let lastError = null;
+    signal?.throwIfAborted();
     const controller = new AbortController();
+    const abort = () => controller.abort(signal.reason);
+    signal?.addEventListener('abort', abort, { once: true });
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
     // 目标地址（v3.25.0 修复）：baseURL 为空 → 本地代理端点（开发模式，模型由服务端指定）；
     // 仅域名（无路径）→ 按 OpenAI 约定补 /v1/chat/completions（用户常直接粘贴 https://api.moonshot.cn 这类根地址）；
@@ -72,6 +75,7 @@ export class SparkLLM {
     const targetUrl = this._openaiChatUrl();
     try {
       for (let attempt = 0; attempt <= retries; attempt++) {
+        signal?.throwIfAborted();
         try {
           const resp = await fetch(targetUrl, {
             method: 'POST',
@@ -114,20 +118,25 @@ export class SparkLLM {
       }
     } finally {
       clearTimeout(timeoutId);
+      signal?.removeEventListener('abort', abort);
     }
     throw lastError || new Error('LLM 请求失败（重试耗尽）');
   }
 
   // Anthropic 格式请求
-  async _request_anthropic(payload, retries, timeoutMs) {
+  async _request_anthropic(payload, retries, timeoutMs, signal) {
     const s = (typeof window !== 'undefined' && window.QINGBAN_SETTINGS) || {};
     if (retries === undefined) retries = s.retryCount ?? 30;
     if (timeoutMs === undefined) timeoutMs = (s.requestTimeout || 120) * 1000;
     let lastError = null;
+    signal?.throwIfAborted();
     const controller = new AbortController();
+    const abort = () => controller.abort(signal.reason);
+    signal?.addEventListener('abort', abort, { once: true });
     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
     try {
       for (let attempt = 0; attempt <= retries; attempt++) {
+        signal?.throwIfAborted();
         try {
           const resp = await fetch(`${this.baseURL}/v1/messages`, {
             method: 'POST',
@@ -171,6 +180,7 @@ export class SparkLLM {
       }
     } finally {
       clearTimeout(timeoutId);
+      signal?.removeEventListener('abort', abort);
     }
     throw lastError || new Error('LLM 请求失败（重试耗尽）');
   }
@@ -444,12 +454,13 @@ export class SparkLLM {
     const modelName = hasImages ? visionModel : chatModel;
     const temperature = settings.temperature ?? 0.7;
     const imgTimeoutMs = hasImages ? Math.max((settings.requestTimeout || 120) * 1000, 180000) : undefined;
+    const maxTokens = context?.maxOutputTokens || settings.maxOutputTokens || window.QINGBAN_CONFIG?.maxOutputTokens || 8192;
 
     console.log(`[LLM] 使用模型: ${modelName} (图片: ${hasImages ? '是' : '否'}) 格式: ${this.apiFormat} 温度: ${temperature}`);
 
     let data;
     const emitSent = () => {
-      if (typeof window !== 'undefined' && window.dispatchEvent) {
+      if (context?.task !== 'habit_refresh' && typeof window !== 'undefined' && window.dispatchEvent) {
         try { window.dispatchEvent(new CustomEvent('qb-llm-stage', { detail: { stage: 'sent', hasImages } })); } catch (_) {}
       }
     };
@@ -458,9 +469,6 @@ export class SparkLLM {
       // ===== Anthropic 格式 =====
       const { system, messages: anthropicMessages } = this._convertToAnthropicMessages(messages);
       const anthropicTools = this._convertToAnthropicTools(tools);
-
-      const baseMax = settings.maxOutputTokens || window.QINGBAN_CONFIG?.maxOutputTokens || 8192;
-      const maxTokens = baseMax;
 
       const payload = {
         model: modelName,
@@ -473,7 +481,7 @@ export class SparkLLM {
 
       try {
         emitSent();
-        data = await this._request_anthropic(payload, undefined, imgTimeoutMs);
+        data = await this._request_anthropic(payload, context?.retries, imgTimeoutMs, context?.signal);
       } catch (e) {
         throw e;
       }
@@ -482,18 +490,17 @@ export class SparkLLM {
 
     } else if (this.apkMode) {
       // ===== OpenAI 格式（讯飞等） =====
-      const baseMax = settings.maxOutputTokens || window.QINGBAN_CONFIG?.maxOutputTokens || 8192;
       const payload = {
         messages,
         tools: tools || undefined,
         model: modelName,
         temperature: temperature,
-        max_tokens: baseMax
+        max_tokens: maxTokens
       };
 
       try {
         emitSent();
-        data = await this._request_openai(payload, undefined, imgTimeoutMs);
+        data = await this._request_openai(payload, context?.retries, imgTimeoutMs, context?.signal);
       } catch (e) {
         if (!this.apkMode && e.message.includes('Failed to fetch')) {
           throw new Error('无法连接后端代理,请先运行 `node server.js`');
@@ -518,11 +525,11 @@ export class SparkLLM {
 
     } else {
       // ===== 开发模式（后端代理） =====
-      const payload = { messages, tools: tools || undefined };
+      const payload = { messages, tools: tools || undefined, max_tokens: context?.maxOutputTokens };
 
       try {
         emitSent();
-        data = await this._request_openai(payload, undefined, imgTimeoutMs);
+        data = await this._request_openai(payload, context?.retries, imgTimeoutMs, context?.signal);
       } catch (e) {
         if (e.message.includes('Failed to fetch')) {
           throw new Error('无法连接后端代理,请先运行 `node server.js`(或 npm start)');

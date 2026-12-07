@@ -3,8 +3,8 @@
 
 // ===== 版本号 =====
 // 每次发布修改版本号，App 启动时显示在顶栏，点击可查看 CHANGELOG
-const APP_VERSION = '3.40.1';
-const APP_VERSION_DATE = '2026-12-04';
+const APP_VERSION = '3.41.0';
+const APP_VERSION_DATE = '2026-12-07';
 // 暴露版本到全局：启动诊断横幅据此判断新包是否真的加载到了最新代码
 window.__qbVersion = APP_VERSION;
 
@@ -15,6 +15,14 @@ const DRAFT_KEY = '.meta/daily-draft.json';
 const THEME_UPGRADE_KEY = 'qingban-theme-upgrade-335';
 
 const CHANGELOG = [
+  {
+    ver: '3.41.0', date: '2026-12-07',
+    items: [
+      '后台分批分析新增对话摘要，习惯刷新最多等待 60 秒，超时保留进度供后续结算继续',
+      '旧习惯保留来源和变更历史，近期未观察到的习惯减少主动引用，新增证据可恢复',
+      '聊天可确认、更改、停止或撤回习惯，手动复核保留近 21 天范围，结算明细正确显示各步骤状态'
+    ]
+  },
   {
     ver: '3.40.1', date: '2026-12-04',
     items: [
@@ -808,6 +816,7 @@ import { LLMService } from './llm-service.js';
 import { ChatManager } from './chat-manager.js';
 import { dailyMessages, messageText, PREFERENCES_PATH, snapshotSignature } from './daily-memory.js';
 import { ProfileLearner } from './profile-learner.js';
+import { activeHabitContext, LEARNED_HABITS_PATH, readHabitArchive, renderHabitArchive } from './learned-habits.js';
 import { DietRecorder } from './diet-recorder.js';
 import { AutoDream } from './auto-dream.js';
 import { NotificationManager } from './notification-manager.js';
@@ -844,7 +853,7 @@ class App {
     this.llmService = new LLMService(this.fm, this.llm, this.onDemandLoader);
     this.chatManager = new ChatManager(this.fm);
     this.autoDream = new AutoDream(this.fm, this.llm, this.onDemandLoader);
-    this.profileLearner = new ProfileLearner(this.fm, this.llm, this.onDemandLoader);
+    this.profileLearner = new ProfileLearner(this.fm, this.llm);
     this.notificationManager = new NotificationManager(this.fm);
     this.habitManager = new HabitManager(this.fm);
     this.backupManager = new BackupManager(this.fm, APP_VERSION);
@@ -1322,7 +1331,7 @@ class App {
         if (this.chatManager.history.length === 0) {
           await this._withTimeout(this.showNewDayWelcomeFull(), 15000, 'showNewDayWelcomeFull');
         } else if (!failed) {
-          this.addMessage('system', `🌅 昨日结算完成：摘要已存入 chat/${pending.date}.md，习惯档案已更新。`);
+          this.addMessage('system', '🌅 昨日结算完成。');
         }
       } catch (e) {
         console.error('[DayRollover] 后台结算失败:', e.message);
@@ -1378,7 +1387,13 @@ class App {
       if (q) {
         // 重试/续跑时复用既有步骤条目（保留 done 状态供 handleDayRollover 跳过）；全新运行则新增
         if (this._rolloverSkipDone && q.steps[this._dtStepIndex]) {
-          q.steps[this._dtStepIndex].label = text;
+          const step = q.steps[this._dtStepIndex];
+          step.label = text;
+          if (step.status !== 'done') {
+            step.status = 'running';
+            delete step.error;
+            delete step.note;
+          }
         } else {
           q.steps.push({ label: text, status: 'running' });
           this._persistRolloverQueue();
@@ -1386,12 +1401,14 @@ class App {
       }
       this._dtStepIndex++;
       this._updateRolloverStripText(text);
+      if (this._rolloverDetailOpen) this._renderRolloverDetail();
     };
     this._dtUpdateStep = (index, status, errMsg = null, note = null) => {
       const q = this._rolloverPending && this._rolloverPending.queue;
       if (q && q.steps[index]) {
         q.steps[index].status = status;
         if (errMsg !== null) q.steps[index].error = errMsg;
+        else if (status === 'done') delete q.steps[index].error;
         if (note !== null) q.steps[index].note = note;
         this._persistRolloverQueue();
       }
@@ -1439,15 +1456,15 @@ class App {
       box.innerHTML = '<div class="rollover-detail-empty">正在准备结算步骤…</div>';
       return;
     }
-    const icon = (s) => (s.status === 'done' ? '✅' : s.status === 'error' ? '⚠️' : '⏳');
+    const icon = status => status === 'done' ? '✅' : status === 'error' ? '⚠️' : '⏳';
     box.innerHTML = steps
       .map((s) => {
         const sub = s.error
-          ? `<div class="rollover-detail-sub rollover-detail-error">${s.error}</div>`
+          ? `<div class="rollover-detail-sub rollover-detail-error">${escapeHtml(s.error)}</div>`
           : s.note
-            ? `<div class="rollover-detail-sub">${s.note}</div>`
+            ? `<div class="rollover-detail-sub">${escapeHtml(s.note)}</div>`
             : '';
-        return `<div class="rollover-detail-row"><span class="rollover-detail-icon">${icon(s.status)}</span><div class="rollover-detail-body"><div>${s.label}</div>${sub}</div></div>`;
+        return `<div class="rollover-detail-row"><span class="rollover-detail-icon">${icon(s.status)}</span><div class="rollover-detail-body"><div>${escapeHtml(s.label)}</div>${sub}</div></div>`;
       })
       .join('');
   }
@@ -1518,8 +1535,9 @@ class App {
     // 步骤 1: 保存昨日对话摘要（从快照生成 — live 历史已切今天，不能读；晚间草稿已覆盖时秒过）
     if (setlOn('dailySummary')) {
       if (this._dtAddStep) this._dtAddStep('保存昨日对话摘要');
-      if (stepDone(0)) {
-        if (this._dtUpdateStep) this._dtUpdateStep(0, 'done');
+      const stepSummary = this._dtStepIndex - 1;
+      if (stepDone(stepSummary)) {
+        if (this._dtUpdateStep) this._dtUpdateStep(stepSummary, 'done');
       } else {
         try {
           let draft = null;
@@ -1528,10 +1546,10 @@ class App {
           } catch (_) {}
           const summary = await this.chatManager.saveDailySummary(this.llm, yesterdayHistory, yesterdayDate, { draft });
           this._onDailySummarySaved(summary);
-          if (this._dtUpdateStep) this._dtUpdateStep(0, 'done', null, summary?.mode === 'fallback' ? '已保存对话全文' : null);
+          if (this._dtUpdateStep) this._dtUpdateStep(stepSummary, 'done', null, summary?.mode === 'fallback' ? '已保存对话全文' : null);
         } catch (e) {
           console.error('[DayRollover] 摘要失败:', e.message);
-          if (this._dtUpdateStep) this._dtUpdateStep(0, 'error', e.message);
+          if (this._dtUpdateStep) this._dtUpdateStep(stepSummary, 'error', e.message);
         }
       }
     }
@@ -1539,47 +1557,33 @@ class App {
     // 步骤 2: 数据完整性检查
     if (setlOn('integrityCheck')) {
       if (this._dtAddStep) this._dtAddStep('检查数据完整性');
-      if (stepDone(1)) {
-        if (this._dtUpdateStep) this._dtUpdateStep(1, 'done');
+      const stepIntegrity = this._dtStepIndex - 1;
+      if (stepDone(stepIntegrity)) {
+        if (this._dtUpdateStep) this._dtUpdateStep(stepIntegrity, 'done');
       } else if (yesterdayHistory.length > 0) {
         try {
           await this._dataIntegrityCheck(yesterdayDate, yesterdayHistory);
-          if (this._dtUpdateStep) this._dtUpdateStep(1, 'done');
+          if (this._dtUpdateStep) this._dtUpdateStep(stepIntegrity, 'done');
         } catch (e) {
           console.error('[DayRollover] 数据检查失败:', e.message);
-          if (this._dtUpdateStep) this._dtUpdateStep(1, 'error', e.message);
+          if (this._dtUpdateStep) this._dtUpdateStep(stepIntegrity, 'error', e.message);
         }
       } else {
-        if (this._dtUpdateStep) this._dtUpdateStep(1, 'done');
+        if (this._dtUpdateStep) this._dtUpdateStep(stepIntegrity, 'done');
       }
     }
 
-    // 步骤 3: 刷新习惯总结（基于近 21 天对话摘要全量分析）
-    // v3.12.0 降频：距上次成功刷新 ≥ 2 天且期间有新对话摘要才跑；失败自动重试 1 次；超时 150s
+    // 步骤 3: 增量刷新习惯总结，失败时保留待处理日期。
     if (setlOn('habitRefresh')) {
-      if (this._dtAddStep) this._dtAddStep('刷新习惯总结（近 21 天）');
+      if (this._dtAddStep) this._dtAddStep('刷新习惯总结（新增记录）');
       const stepHabit = this._dtStepIndex - 1;
       if (stepDone(stepHabit)) {
         if (this._dtUpdateStep) this._dtUpdateStep(stepHabit, 'done');
       } else if (this.profileLearner) {
         try {
-          const skipInfo = await this.profileLearner.shouldSkipRefresh(yesterdayDate);
-          if (skipInfo.skip) {
-            console.log('[DayRollover] 习惯刷新跳过:', skipInfo.reason);
-            if (this._dtUpdateStep) this._dtUpdateStep(stepHabit, 'done', null, '无新数据，已跳过');
-          } else {
-            let refreshResult;
-            try {
-              refreshResult = await this._stepTimeout(this.profileLearner.refreshHabits(21, yesterdayDate), 150000, '习惯刷新');
-            } catch (e1) {
-              console.warn('[DayRollover] 习惯刷新首次失败，10s 后重试:', e1.message);
-              await new Promise((r) => setTimeout(r, 10000));
-              refreshResult = await this._stepTimeout(this.profileLearner.refreshHabits(21, yesterdayDate), 150000, '习惯刷新');
-            }
-            console.log('[DayRollover] 习惯刷新:', refreshResult.summary);
-            await this.profileLearner.markRefreshed(yesterdayDate);
-            if (this._dtUpdateStep) this._dtUpdateStep(stepHabit, 'done');
-          }
+          const result = await this.profileLearner.refreshHabits(21, yesterdayDate, { incremental: true });
+          if (!result.success) throw new Error(result.summary);
+          this._dtUpdateStep?.(stepHabit, 'done', null, result.summary);
         } catch (e) {
           console.error('[DayRollover] 习惯刷新失败:', e.message);
           if (this._dtUpdateStep) this._dtUpdateStep(stepHabit, 'error', e.message);
@@ -2130,7 +2134,7 @@ class App {
     if (summaries.length === 0) return;
 
     // 读取现有的 learned-habits.md
-    const currentHabits = await this.fm.readFile('rules/learned-habits.md') || '';
+    const currentHabits = activeHabitContext(await this.fm.readFile(LEARNED_HABITS_PATH), this.chatManager.currentDate);
 
     // 读取上次的周度总结（如果有）
     const prevWeeklyFiles = allFiles
@@ -2207,11 +2211,6 @@ ${summaries.join('\n\n---\n\n')}
       await this.fm.writeFile(outputPath, content);
       console.log(`[周度总结] 已生成 ${outputPath}`);
 
-      // 同时更新 learned-habits.md — 把周度总结中的稳定习惯合并进去
-      if (prevWeekly) {
-        // 有上次的周度总结 → 用新的覆盖旧的 insights 文件即可
-        // learned-habits.md 已经在步骤3被 refreshHabits 全量刷新过了，不需要重复
-      }
     } catch (e) {
       console.error('[周度总结] LLM 调用失败:', e.message);
       throw e;
@@ -2440,7 +2439,7 @@ ${currentExercise}
       }
       const bodyMetrics = await this.fm.readFile('BODY_METRICS.md') || '';
       const profile = await this.fm.readFile('PROFILE.md') || '';
-      const habits = await this.fm.readFile('rules/learned-habits.md') || '';
+      const habits = activeHabitContext(await this.fm.readFile(LEARNED_HABITS_PATH), today);
       const exercise = await this.fm.readFile('rules/exercise.md') || '';
 
       // 周五/周末日期感知（v3.21.0）：周五附「周末轻计划」，周末语气放松、建议强度减半
@@ -2813,7 +2812,7 @@ ${habits}
     // 菜单项 — 刷新习惯总结
     document.getElementById('menuRefreshHabits').addEventListener('click', () => {
       setMenuOpen(false);
-      if (confirm('确定要刷新习惯总结吗？\n\n这将读取近 21 天的对话记录，让 AI 重新分析并更新你的习惯档案。\n已有习惯档案会被覆盖更新。')) {
+      if (confirm('确定要刷新习惯总结吗？\n\n轻伴会复核近 21 天的对话记录，并把新证据合并到习惯档案。')) {
         this.refreshHabits();
       }
     });
@@ -4085,7 +4084,9 @@ ${habits}
   }
 
   async openFileViewer(path) {
-    const content = await this.fm.readFile(path);
+    const source = await this.fm.readFile(path);
+    const content = path === LEARNED_HABITS_PATH && source
+      ? renderHabitArchive(readHabitArchive(source), this.chatManager.currentDate) : source;
     document.getElementById('viewerTitle').textContent = path;
     const viewer = document.getElementById('viewerContent');
     viewer.innerHTML = path.endsWith('.md')
@@ -4163,7 +4164,9 @@ ${habits}
 
     for (let i = 0; i < existing.length; i++) {
       const path = existing[i];
-      const content = await this.fm.readFile(path);
+      const source = await this.fm.readFile(path);
+      const content = path === LEARNED_HABITS_PATH && source
+        ? renderHabitArchive(readHabitArchive(source), this.chatManager.currentDate) : source;
 
       if (isDateGroup) {
         // 日期类：用卡片式时间线展示
@@ -4292,13 +4295,12 @@ ${habits}
     this.showProgress('正在刷新习惯总结', '读取近 21 天对话记录...');
 
     try {
-      const result = await this.profileLearner.refreshHabits(21);
+      const result = await this.profileLearner.refreshHabits(21, this.chatManager.currentDate);
 
       if (result.success) {
-        this.updateProgress(`已分析 ${result.daysAnalyzed} 天对话，正在生成习惯档案...`);
-        this.addMessage('assistant', `**习惯档案已刷新**\n\n- 分析天数: ${result.daysAnalyzed} 天\n- ${result.summary}\n\nAI 已基于近 ${result.daysAnalyzed} 天的对话记录重新分析了你的生活习惯，包括饮食规律、运动模式、作息时间等。每个习惯条目都标注了出现频率和趋势变化。`);
+        this.addMessage('assistant', result.summary);
         await this.renderFileTree();
-        this.showToast('习惯档案已刷新', `基于近 ${result.daysAnalyzed} 天对话重新分析`, 'success');
+        this.showToast('习惯复核完成', result.summary, 'success');
       } else {
         this.addMessage('assistant', `**刷新失败**\n\n${result.summary}`);
         this.showToast('刷新失败', result.summary, 'error');
@@ -5156,7 +5158,7 @@ updated: ${profile.startDate}
 
     // suggest_habit — AI 推荐习惯
     this.llmService.onSuggestHabit = async () => {
-      const suggestions = await this.habitManager.suggestHabitsFromProfile(this.llm);
+      const suggestions = await this.habitManager.suggestHabitsFromProfile(this.llm, this.chatManager.currentDate);
       return { suggestions };
     };
 
@@ -5487,7 +5489,7 @@ updated: ${profile.startDate}
     suggestList.innerHTML = '<div style="color:var(--muted);padding:12px;">正在分析你的习惯档案...</div>';
 
     try {
-      const suggestions = await this.habitManager.suggestHabitsFromProfile(this.llm);
+      const suggestions = await this.habitManager.suggestHabitsFromProfile(this.llm, this.chatManager.currentDate);
       if (suggestions.length === 0) {
         suggestList.innerHTML = '<div style="color:var(--muted);padding:12px;">暂无推荐，请先添加自定义习惯</div>';
         return;
@@ -7639,6 +7641,7 @@ ${dayLog || '（昨日无修行动态）'}
       else this._hideHealthPage();
     });
     this.fm.onFilesChanged = paths => {
+      if (paths.includes(LEARNED_HABITS_PATH)) this.llmService.invalidateResponseCache();
       if (paths.some(path => [BODY_METRICS_KEY, BODY_HISTORY_KEY, CALORIE_PLAN_PATH, 'PROFILE.md', '.meta/metrics-manual.json'].includes(path))) this._saveHealthGoals();
       if (paths.some(path => [NUTRITION_GOAL_HISTORY_PATH, BODY_HISTORY_KEY, DIET_FIBER_PATH].includes(path))) {
         this._scheduleHealthRefresh();

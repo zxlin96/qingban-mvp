@@ -50,6 +50,34 @@ test('每日摘要通过 OpenAI 和 Anthropic 适配器读取结构化结果', a
   }
 });
 
+test('习惯刷新在两种协议都把取消信号传到请求，并限制输出', async () => {
+  const fetchBefore = globalThis.fetch;
+  const formatBefore = window.QINGBAN_CONFIG.apiFormat;
+  try {
+    for (const format of ['openai', 'anthropic']) {
+      window.QINGBAN_CONFIG.apiFormat = format;
+      const controller = new AbortController();
+      let started;
+      const request = new Promise(resolve => { started = resolve; });
+      globalThis.fetch = (_url, init) => new Promise((resolve, reject) => {
+        started(init);
+        init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+      });
+      const result = new SparkLLM().chat(TEXT_MESSAGES, null, {
+        task: 'habit_refresh', signal: controller.signal, retries: 0, maxOutputTokens: 4096,
+      });
+      const init = await request;
+      assert.equal(JSON.parse(init.body).max_tokens, 4096);
+      controller.abort(new Error('结算超时'));
+      await assert.rejects(result, /结算超时/);
+      assert.equal(init.signal.aborted, true);
+    }
+  } finally {
+    window.QINGBAN_CONFIG.apiFormat = formatBefore;
+    globalThis.fetch = fetchBefore;
+  }
+});
+
 describe('格式转换（OpenAI → Anthropic）', () => {
   test('_hasImages 检测数组 content 中的图片', () => {
     const svc = new SparkLLM();

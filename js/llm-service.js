@@ -8,6 +8,10 @@ import { loadFoodCatalog, lookupFood } from './food-catalog.js';
 import { bodyAnalysisContext } from './body-measurements.js';
 import { BODY_METRICS } from './body-metrics-schema.js';
 import { CALORIE_PLAN_PATH, loadNutritionGoalState, NUTRITION_GOAL_HISTORY_PATH } from './nutrition-goals.js';
+import {
+  activeHabitContext, habitArchiveBody, HABIT_SECTIONS, LEARNED_HABITS_PATH,
+  localHabitDate, mergeHabitChange, readHabitArchive, renderHabitArchive, validateHabitChange,
+} from './learned-habits.js';
 
 const READ_ONLY_TOOLS = new Set([
   'read_file', 'search_files', 'get_habit_status', 'suggest_habit', 'get_exercise_status',
@@ -75,7 +79,7 @@ export class LLMService {
     // v3.11.0：PROFILE.md / BODY_METRICS.md 移出固定前缀（AI 会频繁写入，每写一次就失效整个前缀
     // 的 KV 缓存），改为动态注入 —— 前缀变成纯静态（CLAUDE.md + rules/），缓存存活期大幅延长
     this._fixedFiles = [
-      'CLAUDE.md', 'rules/learned-habits.md', 'rules/allergies.md',
+      'CLAUDE.md', 'rules/allergies.md',
       'rules/preferences.md', 'rules/food-types.md', 'rules/exercise.md',
       'rules/pet-personality.md' // 宠物性格档案（v3.25.0，结算时 LLM 更新，收尾统一失效缓存）
     ];
@@ -95,17 +99,12 @@ export class LLMService {
   // 只含纯静态文件；PROFILE/BODY_METRICS 由 buildSystemPrompt 动态注入（见 v3.11.0 注释）
   async _buildFixedPrefix() {
     const claudeMd = await this.fm.readFile('CLAUDE.md');
-    const learned = await this.fm.readFile('rules/learned-habits.md');
     const allergies = await this.fm.readFile('rules/allergies.md');
     const preferences = await this.fm.readFile('rules/preferences.md');
     const foodTypes = await this.fm.readFile('rules/food-types.md');
     const exercise = await this.fm.readFile('rules/exercise.md');
 
     return `${claudeMd || ''}
-
----
-# AI 学习到的用户习惯（固定注入）
-${learned || '（暂无学习记录）'}
 
 ---
 # 过敏与忌口（固定注入）
@@ -146,8 +145,13 @@ ${exercise || '（暂无记录）'}`;
       this._cachedPrefix = null;
       this._prefixCacheValid = false;
       this._prefixRevision++;
-      this._responseCache.clear();
+      this.invalidateResponseCache();
     }
+  }
+
+  invalidateResponseCache() {
+    this._responseCache.clear();
+    this._pendingCacheKey = null;
   }
 
   // ===== 第三层：响应缓存方法 =====
@@ -253,6 +257,7 @@ ${exercise || '（暂无记录）'}`;
 
     // 模拟日期
     const simDate = context?.currentDate || dateStr;
+    const habits = activeHabitContext(await this.fm.readFile(LEARNED_HABITS_PATH), simDate);
 
     const histDays = window.QINGBAN_SETTINGS?.historyDays ?? 7;
     let history;
@@ -346,6 +351,10 @@ ${profile || '（暂无记录）'}
 ${metrics || '（暂无记录）'}
 
 ---
+# 当前有效的学习习惯
+${habits || '（暂无有效习惯）'}
+
+---
 # 相关历史与来源
 ${historicalText}
 
@@ -384,7 +393,7 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
         type: 'function',
         function: {
           name: 'write_file',
-          description: '写入或更新本地 MD 文件。明确饮食偏好用 remember_preference。',
+          description: '写入或更新本地 MD 文件。明确饮食偏好用 remember_preference，学习习惯用 update_learned_habit。',
           parameters: {
             type: 'object',
             properties: {
@@ -409,6 +418,24 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
               quote: { type: 'string', description: '明确表达长期偏好或撤回的逐字原话' },
             },
             required: ['subject', 'action', 'quote'],
+          },
+        },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'update_learned_habit',
+          description: '根据用户本轮明确表达，确认、调整、停止或忘掉一个学习习惯。沿用已有分组与主题。遇到改名时填 previousTopic；仅有单日行为或临时暂停不调用。与打卡项目、长期饮食偏好和过敏档案各自独立。',
+          parameters: {
+            type: 'object',
+            properties: {
+              action: { type: 'string', enum: ['confirm', 'stop', 'forget'] },
+              section: { type: 'string', enum: HABIT_SECTIONS },
+              topic: { type: 'string', description: '该习惯的简短主题。停止或忘掉时填已有主题。' },
+              previousTopic: { type: 'string', description: '调整主题时填写旧主题，例如 饭后散步。' },
+              quote: { type: 'string', description: '本轮用户明确表达的逐字原话' },
+            },
+            required: ['action', 'section', 'topic', 'quote'],
           },
         },
       },
@@ -837,6 +864,10 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
           if (result === null) {
             result = `Error: file not found: ${args.path}`;
           }
+          if (args.path === LEARNED_HABITS_PATH && !result.startsWith('Error:')) {
+            const date = context?.currentDate || localHabitDate();
+            result = habitArchiveBody(renderHabitArchive(readHabitArchive(result), date));
+          }
           displayName = `read_file("${args.path}")`;
           break;
 
@@ -847,6 +878,10 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
           }
           if (args.path === PREFERENCES_PATH) {
             result = 'Error: 饮食偏好请调用 remember_preference';
+            break;
+          }
+          if (args.path === LEARNED_HABITS_PATH) {
+            result = 'Error: 学习习惯请调用 update_learned_habit';
             break;
           }
           result = await this.fm.writeFile(args.path, args.content);
@@ -869,6 +904,10 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
             result = 'Error: 饮食偏好请调用 remember_preference';
             break;
           }
+          if (args.path === LEARNED_HABITS_PATH) {
+            result = 'Error: 学习习惯请调用 update_learned_habit';
+            break;
+          }
           result = await this.fm.appendFile(args.path, args.content);
           displayName = `append_file("${args.path}", ${args.content.length} chars)`;
           // KV Cache 优化：如果修改的是固定文件，失效前缀缓存
@@ -887,6 +926,22 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
           });
           if (writes[PREFERENCES_PATH]) this._invalidatePrefixCache(PREFERENCES_PATH);
           result = JSON.stringify({ success: true, changed: Boolean(writes[PREFERENCES_PATH]), subject: change.subject });
+          break;
+        }
+
+        case 'update_learned_habit': {
+          const change = validateHabitChange(args, context?.preferenceSource);
+          if (!change) {
+            result = JSON.stringify({ success: false, message: '需要本轮用户明确表达的习惯变更原话' });
+            break;
+          }
+          const writes = await this.fm.updateFiles([LEARNED_HABITS_PATH], current => {
+            const state = readHabitArchive(current[LEARNED_HABITS_PATH]);
+            return mergeHabitChange(state, change) ? { [LEARNED_HABITS_PATH]: renderHabitArchive(state, change.date) } : {};
+          });
+          const updated = Object.hasOwn(writes, LEARNED_HABITS_PATH);
+          if (updated) this.invalidateResponseCache();
+          result = JSON.stringify(updated ? { success: true } : { success: false, message: '习惯未找到、名称重复或已有更新的更正' });
           break;
         }
 
@@ -1269,7 +1324,7 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
     ) || (typeof userMessage !== 'string');
 
     if (!hasImages) {
-      const cacheKey = (context?.currentDate || '') + '|' + this._computeResponseCacheKey(userMessage, conversationHistory);
+      const cacheKey = (context?.currentDate || localHabitDate()) + '|' + this._computeResponseCacheKey(userMessage, conversationHistory);
       const cached = this._getResponseFromCache(cacheKey);
       if (cached) {
         return cached;
