@@ -44,19 +44,75 @@ test('首次忽略旧结算日期，先补最早三天，后续补积压并恢�
 
   const first = await run(learner, '2026-12-06');
   assert.equal(first.remainingDays, 2);
-  assert.deepEqual(calls[0].records.map(record => record.date), ['2026-12-01', '2026-12-02', '2026-12-03']);
-  assert.match(calls[0].records[1].text, /^正式摘要/);
-  assert.ok(calls[0].tokens <= 6000);
+  assert.deepEqual(calls.map(call => call.records.map(record => record.date)), [
+    ['2026-12-01'], ['2026-12-02'], ['2026-12-03'],
+  ]);
+  assert.match(calls[1].records[0].text, /^正式摘要/);
+  assert.ok(calls.every(call => call.tokens <= 2800));
   assert.equal(readHabitArchive(await fm.readFile(LEARNED_HABITS_PATH)).processedThrough, '2026-12-03');
   assert.equal((await run(learner, '2026-12-06')).skipped, true);
   assert.equal((await run(learner, '2026-12-07')).remainingDays, 0);
-  assert.deepEqual(calls[1].records.map(record => record.date), ['2026-12-04', '2026-12-06']);
+  assert.deepEqual(calls.slice(3).map(call => call.records[0].date), ['2026-12-04', '2026-12-06']);
 
   fm.files.set('chat/2026-12-08.md', evidence);
   assert.equal((await run(learner, '2026-12-08')).skipped, true);
   assert.equal((await run(learner, '2026-12-09')).daysAnalyzed, 2);
   assert.equal((await run(learner, '2026-12-11')).summary, '无新对话摘要');
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 7);
+});
+
+test('后一天超时也保留前一天证据，重跑从第一条未处理摘要继续', async () => {
+  const first = '2026-12-04';
+  const second = '2026-12-05';
+  const third = '2026-12-06';
+  let completeLate;
+  const { fm, learner, calls } = learnerWith({
+    [LEARNED_HABITS_PATH]: legacy,
+    ['chat/' + first + '.md']: evidence,
+    ['chat/' + second + '.md']: evidence,
+    ['chat/' + third + '.md']: evidence,
+  }, records => {
+    if (calls.length === 2) return new Promise(resolve => { completeLate = resolve; });
+    return [{ section: '运动规律', topic, quote: evidence, date: records[0].date }];
+  });
+
+  const partial = await run(learner, third, { timeoutMs: 50 });
+  assert.equal(partial.success, false);
+  assert.equal(partial.daysAnalyzed, 1);
+  assert.equal(partial.remainingDays, 2);
+  assert.match(partial.summary, /等待 2026-12-05 的模型回复.*已保存 1 天的进度/);
+  assert.equal(calls[0].context.signal, calls[1].context.signal);
+  assert.equal(calls[1].context.signal.aborted, true);
+  const content = await fm.readFile(LEARNED_HABITS_PATH);
+  const progress = readHabitArchive(content);
+  assert.equal(progress.processedThrough, first);
+  assert.equal(progress.settledOn, null);
+  assert.equal(progress.backlog, true);
+  assert.deepEqual(progress.entries[0].evidence.map(item => item.date), [first]);
+
+  completeLate([{ section: '运动规律', topic, quote: evidence, date: second }]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(await fm.readFile(LEARNED_HABITS_PATH), content);
+  assert.equal((await run(learner, third)).daysAnalyzed, 2);
+  assert.deepEqual(calls.map(call => call.records[0].date), [first, second, second, third]);
+  const finalState = readHabitArchive(await fm.readFile(LEARNED_HABITS_PATH));
+  assert.deepEqual(finalState.entries[0].evidence.map(item => item.date), [first, second, third]);
+  assert.equal(finalState.settledOn, third);
+});
+
+test('单日自动请求优先带相关旧习惯，长档案仍在输入预算内', async () => {
+  const date = '2026-12-06';
+  const oldTopics = Array.from({ length: 45 }, (_, index) => '- ' + index + '号历史习惯').join('\n');
+  const { fm, learner, calls } = learnerWith({
+    [LEARNED_HABITS_PATH]: '# 习惯\n\n## 运动规律\n' + oldTopics + '\n- ' + topic,
+    ['chat/' + date + '.md']: evidence.repeat(80),
+  });
+  assert.equal((await run(learner, date)).success, true);
+  assert.equal(calls[0].candidates.length, 12);
+  assert.equal(calls[0].candidates[0].topic, topic);
+  assert.ok(calls[0].tokens <= 2800);
+  const state = readHabitArchive(await fm.readFile(LEARNED_HABITS_PATH));
+  assert.ok(state.entries.some(entry => entry.topic === '44号历史习惯'));
 });
 
 test('证据按不同日期去重，旧习惯可休眠并凭新证据恢复', async () => {
@@ -189,7 +245,7 @@ test('空正文、截断或格式有误时，原批次可补试一次并接受�
     assert.deepEqual(calls[0].records, calls[1].records);
     assert.equal(calls[0].context.signal, calls[1].context.signal);
     assert.match(calls[1].system, /上次输出未能读取/);
-    assert.ok(calls[1].tokens <= 6000);
+    assert.ok(calls[1].tokens <= 2800);
     assert.equal(readHabitArchive(await fm.readFile(LEARNED_HABITS_PATH)).processedThrough, date);
   }
 });

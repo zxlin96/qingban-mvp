@@ -3,7 +3,7 @@
 
 // ===== 版本号 =====
 // 每次发布修改版本号，App 启动时显示在顶栏，点击可查看 CHANGELOG
-const APP_VERSION = '3.41.2';
+const APP_VERSION = '3.41.3';
 const APP_VERSION_DATE = '2026-12-07';
 // 暴露版本到全局：启动诊断横幅据此判断新包是否真的加载到了最新代码
 window.__qbVersion = APP_VERSION;
@@ -15,6 +15,13 @@ const DRAFT_KEY = '.meta/daily-draft.json';
 const THEME_UPGRADE_KEY = 'qingban-theme-upgrade-335';
 
 const CHANGELOG = [
+  {
+    ver: '3.41.3', date: '2026-12-07',
+    items: [
+      '后台习惯刷新按天请求模型，只带少量相关旧习惯，每天核验后立即保存',
+      '60 秒内只完成部分日期时保留已完成进度，下次从未处理日期继续，结算明细显示超时阶段'
+    ]
+  },
   {
     ver: '3.41.2', date: '2026-12-07',
     items: [
