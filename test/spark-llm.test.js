@@ -78,6 +78,29 @@ test('习惯刷新在两种协议都把取消信号传到请求，并限制输�
   }
 });
 
+test('非流式调用在直连和本地代理保留模型的截断原因', async () => {
+  const fetchBefore = globalThis.fetch;
+  const cfg = window.QINGBAN_CONFIG;
+  try {
+    for (const provider of ['openai', 'anthropic', 'proxy']) {
+      window.QINGBAN_CONFIG = {
+        ...cfg,
+        apiFormat: provider === 'anthropic' ? 'anthropic' : 'openai',
+        apiKey: provider === 'proxy' ? '' : cfg.apiKey,
+      };
+      globalThis.fetch = async () => jsonResponse(provider === 'anthropic'
+        ? { stop_reason: 'max_tokens', content: [{ type: 'thinking', thinking: '…' }] }
+        : { choices: [{ finish_reason: 'length', message: { content: null, reasoning_content: '…' } }] });
+      const result = await new SparkLLM().chat(TEXT_MESSAGES, null, { task: 'habit_refresh', retries: 0 });
+      assert.equal(result.stop_reason, provider === 'anthropic' ? 'max_tokens' : 'length');
+      assert.equal(result.content, '');
+    }
+  } finally {
+    window.QINGBAN_CONFIG = cfg;
+    globalThis.fetch = fetchBefore;
+  }
+});
+
 describe('格式转换（OpenAI → Anthropic）', () => {
   test('_hasImages 检测数组 content 中的图片', () => {
     const svc = new SparkLLM();

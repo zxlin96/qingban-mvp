@@ -352,6 +352,7 @@ export class SparkLLM {
       role: 'assistant',
       content: textContent,
       tool_calls: toolCalls.length > 0 ? toolCalls : null,
+      stop_reason: data.stop_reason ?? null,
       model: modelName,
       usage: {
         prompt_tokens: usage.input_tokens || 0,
@@ -515,6 +516,7 @@ export class SparkLLM {
         role: 'assistant',
         content: message.content ?? '',
         tool_calls: message.tool_calls || null,
+        stop_reason: choice?.finish_reason ?? null,
         model: modelName,
         usage: {
           prompt_tokens: usage.prompt_tokens || usage.input_tokens || 0,
@@ -544,6 +546,7 @@ export class SparkLLM {
         role: 'assistant',
         content: message.content ?? '',
         tool_calls: message.tool_calls || null,
+        stop_reason: choice?.finish_reason ?? null,
         model: modelName,
         usage: {
           prompt_tokens: usage.prompt_tokens || 0,

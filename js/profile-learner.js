@@ -8,6 +8,8 @@ import {
 const BATCH_DAYS = 3;
 const AUTO_INPUT_TOKENS = 6000;
 const AUTO_TIMEOUT_MS = 60000;
+const FORMAT_RETRY_PROMPT = '\n上次输出未能读取。请直接返回一个完整的 observations JSON 对象，使用简短主题和最短可核对原句，不添加解释。没有可核对观察时返回 {"observations":[]}。';
+const FORMAT_RETRY_TOKENS = estimateTokens(FORMAT_RETRY_PROMPT);
 
 function isConnectionInterrupted(error) {
   return /^(unexpected end of stream|connection reset|socket hang up|failed to fetch|networkerror|network request failed)/i
@@ -49,12 +51,52 @@ function observedStatement(text, quote) {
   return !/计划|打算|如果|假设|建议|还没|没去|没做|不再|朋友说|同事说|[他她]说|过敏|医嘱/.test(context);
 }
 
-function parseObservations(content, records, candidates) {
-  const text = typeof content === 'string' ? content.trim() : '';
-  const body = /^`{3}(?:json)?\s*([\s\S]*?)`{3}$/i.exec(text)?.[1] || text;
+class HabitResponseError extends Error {}
+
+// 提取完整的 JSON 对象，允许代码围栏和前后说明，忽略字符串中的花括号。
+function* jsonObjects(text) {
+  const starts = /\{\s*(?=["}])/g;
+  let start;
+  while ((start = starts.exec(text)) !== null) {
+    let depth = 1;
+    let inString = false;
+    for (let i = starts.lastIndex; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === '"') {
+        inString = !inString;
+      } else if (inString) {
+        if (ch === '\\') i++;
+      } else if (ch === '{') {
+        depth++;
+      } else if (ch === '}' && --depth === 0) {
+        starts.lastIndex = i + 1;
+        yield text.slice(start.index, i + 1);
+        break;
+      }
+    }
+    if (depth > 0) return;
+  }
+}
+
+function parseObservations(response, records, candidates) {
+  if (['length', 'max_tokens'].includes(response?.stop_reason)) {
+    throw new HabitResponseError('模型的习惯观察输出被截断，本批记录待下次刷新');
+  }
+  const text = typeof response?.content === 'string'
+    ? response.content.trim().replace(/^(?:<think>[\s\S]*?<\/think>\s*)+/i, '')
+    : '';
+  if (!text || /^<think>/i.test(text)) {
+    throw new HabitResponseError('模型没有返回习惯观察正文，本批记录待下次刷新');
+  }
   let observations;
-  try { observations = JSON.parse(body).observations; } catch (_) { /* 统一报错 */ }
-  if (!Array.isArray(observations)) throw new Error('模型未返回有效的习惯观察');
+  for (const body of jsonObjects(text)) {
+    let result;
+    try { result = JSON.parse(body); } catch (_) { continue; }
+    if (!Array.isArray(result.observations)) continue;
+    if (observations) throw new HabitResponseError('模型返回了多份习惯观察，本批记录待下次刷新');
+    observations = result.observations;
+  }
+  if (!observations) throw new HabitResponseError('模型返回的习惯观察格式有误，本批记录待下次刷新');
   const valid = observations.flatMap(item => {
     const { id, section, topic, date, quote } = item || {};
     const source = records.find(record => record.date === date);
@@ -141,7 +183,7 @@ export class ProfileLearner {
       const text = archiveExcerpt(content, limit);
       if (text) {
         records.push({ date: sourceDate, text });
-        if (incremental && prepareInput() > AUTO_INPUT_TOKENS) {
+        if (incremental && prepareInput() + FORMAT_RETRY_TOKENS > AUTO_INPUT_TOKENS) {
           records.pop();
           break;
         }
@@ -157,7 +199,7 @@ export class ProfileLearner {
     known.sort((a, b) => Number(material.includes(b.topic)) - Number(material.includes(a.topic)));
     for (const candidate of known.slice(0, 50)) {
       candidates.push(candidate);
-      if (incremental && prepareInput() > AUTO_INPUT_TOKENS) {
+      if (incremental && prepareInput() + FORMAT_RETRY_TOKENS > AUTO_INPUT_TOKENS) {
         candidates.pop();
         break;
       }
@@ -168,16 +210,22 @@ export class ProfileLearner {
     if (records.length) {
       stats.inputTokens = prepareInput();
       const context = { task: 'habit_refresh', signal, retries: 0, maxOutputTokens: 4096 };
-      let response;
-      try {
-        response = await this.llm.chat(messages, null, context);
-      } catch (error) {
-        if (!isConnectionInterrupted(error)) throw error;
+      const read = async (requestMessages) => {
+        const response = await this.llm.chat(requestMessages, null, context);
         signal.throwIfAborted();
-        response = await this.llm.chat(messages, null, context);
+        return parseObservations(response, records, candidates);
+      };
+      try {
+        observations = await read(messages);
+      } catch (error) {
+        const formatError = error instanceof HabitResponseError;
+        if (!formatError && !isConnectionInterrupted(error)) throw error;
+        signal.throwIfAborted();
+        const retryMessages = formatError
+          ? [{ ...messages[0], content: SYSTEM_PROMPT + FORMAT_RETRY_PROMPT }, messages[1]]
+          : messages;
+        observations = await read(retryMessages);
       }
-      signal.throwIfAborted();
-      observations = parseObservations(response?.content, records, candidates);
     }
 
     let changes = 0;

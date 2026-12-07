@@ -20,8 +20,10 @@ function learnerWith(files, answer = () => []) {
       assert.equal(tools, null);
       assert.equal(context.retries, 0);
       const { records, candidates } = JSON.parse(messages[1].content);
-      calls.push({ records, candidates, context, tokens: messages.reduce((sum, msg) => sum + estimateTokens(msg.content), 0) });
-      return { content: JSON.stringify({ observations: await answer(records, candidates, context) }) };
+      calls.push({ records, candidates, context, system: messages[0].content,
+        tokens: messages.reduce((sum, msg) => sum + estimateTokens(msg.content), 0) });
+      const response = await answer(records, candidates, context);
+      return Array.isArray(response) ? { content: JSON.stringify({ observations: response }) } : response;
     },
   };
   return { fm, calls, learner: new ProfileLearner(fm, llm) };
@@ -154,6 +156,61 @@ test('模型断流后只补试一次，成功才前移增量日期', async () =>
   assert.equal(calls.length, 4);
   assert.equal(calls[2].context.signal, calls[3].context.signal);
   assert.equal(readHabitArchive(await fm.readFile(LEARNED_HABITS_PATH)).processedThrough, '2026-12-06');
+});
+
+test('可从带思考、说明和代码围栏的回复读取同一份有效 JSON', async () => {
+  const date = '2026-12-06';
+  const quote = '午饭后完成了{散步}，我标记为"已走"';
+  const body = JSON.stringify({ observations: [{ date, section: '运动规律', topic, quote }] });
+  const wrapped = '<think>输出参考 {"observations":[]}。</think>\n提取格式 {"类型":"习惯"}。\n```JSON\n' + body + '\n```\n已完成。';
+  const { fm, learner, calls } = learnerWith({ ['chat/' + date + '.md']: quote }, () => ({ content: wrapped }));
+
+  assert.equal((await run(learner, date)).changes, 1);
+  assert.equal(calls.length, 1);
+  const archive = readHabitArchive(await fm.readFile(LEARNED_HABITS_PATH));
+  assert.equal(archive.processedThrough, date);
+  assert.equal(archive.entries[0].evidence[0].quote, quote);
+});
+
+test('空正文、截断或格式有误时，原批次可补试一次并接受明确的空结果', async () => {
+  const date = '2026-12-06';
+  for (const response of [
+    { content: '<think>准备输出 {"observations":[]}' },
+    { content: '{"observations":[]}', stop_reason: 'length' },
+    { content: '从记录中没有发现明显的习惯。' },
+  ]) {
+    const { fm, learner, calls } = learnerWith({
+      [LEARNED_HABITS_PATH]: legacy, ['chat/' + date + '.md']: evidence.repeat(80),
+    }, () => (calls.length === 1 ? response : []));
+    const result = await run(learner, date);
+    assert.equal(result.success, true);
+    assert.equal(result.changes, 0);
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[0].records, calls[1].records);
+    assert.equal(calls[0].context.signal, calls[1].context.signal);
+    assert.match(calls[1].system, /上次输出未能读取/);
+    assert.ok(calls[1].tokens <= 6000);
+    assert.equal(readHabitArchive(await fm.readFile(LEARNED_HABITS_PATH)).processedThrough, date);
+  }
+});
+
+test('两次都截断或存在多份结果时保留档案和待处理日期', async () => {
+  const date = '2026-12-06';
+  for (const { response, message } of [
+    { response: { content: '{"observations":[', stop_reason: 'max_tokens' }, message: /输出被截断/ },
+    { response: { content: '{"observations":[]}\n{"observations":[]}' }, message: /多份习惯观察/ },
+    { response: { content: '' }, message: /没有返回习惯观察正文/ },
+    { response: { content: '无结论' }, message: /习惯观察格式有误/ },
+  ]) {
+    const { fm, learner, calls } = learnerWith({
+      [LEARNED_HABITS_PATH]: legacy, ['chat/' + date + '.md']: evidence,
+    }, () => response);
+    const result = await run(learner, date);
+    assert.equal(result.success, false);
+    assert.match(result.summary, message);
+    assert.equal(calls.length, 2);
+    assert.equal(await fm.readFile(LEARNED_HABITS_PATH), legacy);
+  }
 });
 
 test('鉴权失败直接返回，超时后收到断流也不会发起重试', async () => {

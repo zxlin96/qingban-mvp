@@ -3,7 +3,7 @@
 
 // ===== 版本号 =====
 // 每次发布修改版本号，App 启动时显示在顶栏，点击可查看 CHANGELOG
-const APP_VERSION = '3.41.1';
+const APP_VERSION = '3.41.2';
 const APP_VERSION_DATE = '2026-12-07';
 // 暴露版本到全局：启动诊断横幅据此判断新包是否真的加载到了最新代码
 window.__qbVersion = APP_VERSION;
@@ -15,6 +15,13 @@ const DRAFT_KEY = '.meta/daily-draft.json';
 const THEME_UPGRADE_KEY = 'qingban-theme-upgrade-335';
 
 const CHANGELOG = [
+  {
+    ver: '3.41.2', date: '2026-12-07',
+    items: [
+      '习惯刷新可读取带说明或代码块的结构化回复，并继续核对每条习惯的日期和原文',
+      '模型回复为空、被截断或格式有误时，在原时间预算内补试一次；仍失败则保留本批记录'
+    ]
+  },
   {
     ver: '3.41.1', date: '2026-12-07',
     items: [
