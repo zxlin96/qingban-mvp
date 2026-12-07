@@ -994,7 +994,7 @@ export class CultivationManager {
   async tickDaily(yesterdayDate, habitInfo = {}) {
     const state = await this._loadState();
     if (!state) return { changed: false, demonBursted: false };
-    if (state.lastTickDate === yesterdayDate) {
+    if (state.lastTickDate >= yesterdayDate) {
       return { changed: false, demonBursted: false }; // 幂等
     }
     state.lastTickDate = yesterdayDate;

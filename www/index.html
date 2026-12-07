@@ -648,6 +648,11 @@ try {
     </div>
     <div class="modal-body" style="padding:16px;max-height:70vh;overflow-y:auto;">
       <div class="settings-note" style="margin-bottom:12px;">勾选需要执行的步骤，未勾选的步骤在凌晨跨天结算时自动跳过。「昨日摘要」是后续习惯分析/周报的数据基础，关闭可能导致后续步骤数据不全。</div>
+      <div class="settings-row" id="setlNightlyRow" hidden>
+        <label><input type="checkbox" id="setlNightly" class="settings-check"> 凌晨自动结算</label>
+        <div id="settlementSchedule" class="settings-note"></div>
+      </div>
+      <button class="btn" id="viewLastSettlement" type="button">查看结算记录</button>
 
       <div class="settings-group">
         <div class="settings-group-title">对话与数据</div>
@@ -725,12 +730,18 @@ try {
 <div class="file-viewer" id="rolloverOverlay" style="display:none;">
   <div class="modal" style="max-width:420px;">
     <div class="modal-header">
-      <span class="title">昨日结算</span>
+      <span class="title" id="rolloverTitle">昨日结算</span>
       <button class="btn" id="closeRollover">关闭</button>
     </div>
     <div class="modal-body" style="padding:16px;max-height:60vh;overflow-y:auto;">
       <div id="rolloverDetailList" class="rollover-detail-list"></div>
-      <div class="settings-note">结算在后台进行，可继续聊天。习惯总结可在这里继续补齐，重建索引可在菜单中重试。</div>
+      <button class="btn" id="retrySettlement" type="button" hidden>继续未完成的结算</button>
+      <details class="habit-trace-block" id="settlementDiagnostics">
+        <summary>调试详情</summary>
+        <pre id="settlementDiagnosticText"></pre>
+        <button class="btn" id="copySettlementDiagnostics" type="button">复制调试摘要</button>
+      </details>
+      <div class="settings-note">结算进行时可以继续聊天。</div>
     </div>
   </div>
 </div>

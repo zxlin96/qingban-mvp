@@ -25,6 +25,13 @@
 
         </activity>
 
+        <receiver android:name=".SettlementClockReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"
@@ -39,6 +46,7 @@
     <!-- Permissions -->
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!-- 蓝牙体脂秤（@capacitor-community/bluetooth-le）：扫描仅用于找秤、不推导位置，
          Android 12+ 只需 SCAN+CONNECT 运行时授权；BLUETOOTH_CONNECT 与旧版位置权限

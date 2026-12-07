@@ -23,6 +23,7 @@ public class MainActivity extends BridgeActivity {
   @Override
   public void onCreate(Bundle savedInstanceState) {
     registerPlugin(HabitHttpPlugin.class);
+    registerPlugin(NightlySettlementPlugin.class);
     super.onCreate(savedInstanceState);
     View content = findViewById(android.R.id.content);
     CapacitorWebView web = content instanceof ViewGroup ? findWebView((ViewGroup) content) : null;
@@ -55,6 +56,18 @@ public class MainActivity extends BridgeActivity {
       }
       return windowInsets;
     });
+  }
+
+  @Override
+  public void onResume() {
+    NightlySettlementSchedule.foreground = true;
+    super.onResume();
+  }
+
+  @Override
+  public void onPause() {
+    NightlySettlementSchedule.foreground = false;
+    super.onPause();
   }
 
   private CapacitorWebView findWebView(ViewGroup group) {

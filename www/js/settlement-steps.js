@@ -14,6 +14,8 @@ export const SETTLEMENT_STEP_LABELS = {
   memorySnapshot: '快照记忆文件',
   weeklyReport: '生成 AI 周报',
   rebuildIndex: '重建记忆索引',
+  refreshReminders: '刷新每日定点提醒',
+  autoDream: '生成长期洞察',
 };
 
 export const SETTLEMENT_STEP_IDS = Object.keys(SETTLEMENT_STEP_LABELS);
@@ -31,6 +33,8 @@ export function restoreSettlementSteps(savedSteps) {
       id,
       label: SETTLEMENT_STEP_LABELS[id],
       status,
+      ...(Number.isInteger(saved.attempt) && { attempt: saved.attempt }),
+      ...((status === 'error' || status === 'deferred') && saved.reason ? { reason: saved.reason } : {}),
       ...(status === 'error' && saved.error ? { error: saved.error } : {}),
       ...((status === 'done' || status === 'deferred') && saved.note ? { note: saved.note } : {}),
     });

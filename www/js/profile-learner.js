@@ -147,7 +147,8 @@ export class ProfileLearner {
     this.llm = llm;
   }
 
-  async refreshHabits(days = 21, baseDate, { incremental = false, timeoutMs, forceRetry = false, onProgress } = {}) {
+  async refreshHabits(days = 21, baseDate, { incremental = false, timeoutMs, forceRetry = false,
+    onProgress, maxBatches = BATCH_DAYS } = {}) {
     if (this._refreshingHabits) {
       return { success: false, busy: true, deferred: true, summary: '已有习惯刷新正在进行' };
     }
@@ -168,7 +169,7 @@ export class ProfileLearner {
     this._refreshingHabits = true;
     try {
       report('scan');
-      const result = await this._refresh(days, date, { incremental, forceRetry, timeoutMs, stats, report });
+      const result = await this._refresh(days, date, { incremental, forceRetry, timeoutMs, stats, report, maxBatches });
       stats.status = result.deferred ? 'deferred' : result.skipped ? 'skipped' : 'success';
       stats.remainingDays = result.remainingDays;
       return result;
@@ -183,7 +184,7 @@ export class ProfileLearner {
     }
   }
 
-  async _refresh(days, date, { incremental, forceRetry, timeoutMs, stats, report }) {
+  async _refresh(days, date, { incremental, forceRetry, timeoutMs, stats, report, maxBatches }) {
     if (!moveDate(date, 0)) throw new Error('习惯刷新日期无效');
     let original = readHabitArchive(await this.fm.readFile(LEARNED_HABITS_PATH));
     const retries = incremental ? original.habitRetry || {} : {};
@@ -200,7 +201,7 @@ export class ProfileLearner {
     const now = Date.now();
     const ready = paths.filter(([day]) => Object.hasOwn(retries, day) && (forceRetry || (retries[day]?.retryAt || 0) <= now));
     // 先给一个旧失败日期机会，剩余位优先用于尚未尝试的日期。
-    const batches = incremental ? [...ready.slice(0, 1), ...fresh, ...ready.slice(1)].slice(0, BATCH_DAYS).map(path => [path])
+    const batches = incremental ? [...ready.slice(0, 1), ...fresh, ...ready.slice(1)].slice(0, maxBatches).map(path => [path])
       : [paths.slice(0, days)];
     stats.remainingDays = paths.length;
     if (!batches.length) {

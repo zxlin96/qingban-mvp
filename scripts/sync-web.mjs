@@ -4,7 +4,7 @@
 //   node scripts/sync-web.mjs --check  # 只校验: MD5 比对 + 孤儿检测, 不一致退出码 1
 //
 // 管理范围（仅这些路径参与同步, android assets 根下的 cordova.js 等生成物不碰）:
-//   js/  css/  data/  icons/  images/  index.html  manifest.json  sw.js
+//   js/  css/  data/  icons/  images/  index.html  settlement.html  manifest.json  sw.js
 // 目标:  源目录 → www/ → android/app/src/main/assets/public/
 
 import { createHash } from 'node:crypto';
@@ -25,6 +25,7 @@ const DIR_MAPPINGS = [
 ];
 const FILE_MAPPINGS = [
   { src: join(ROOT, 'index.html'), dests: [join(ROOT, 'www', 'index.html'), join(ANDROID_ASSETS, 'index.html')] },
+  { src: join(ROOT, 'settlement.html'), dests: [join(ROOT, 'www', 'settlement.html'), join(ANDROID_ASSETS, 'settlement.html')] },
   { src: join(ROOT, 'manifest.json'), dests: [join(ROOT, 'www', 'manifest.json'), join(ANDROID_ASSETS, 'manifest.json')] },
   { src: join(ROOT, 'sw.js'), dests: [join(ROOT, 'www', 'sw.js'), join(ANDROID_ASSETS, 'sw.js')] },
 ];

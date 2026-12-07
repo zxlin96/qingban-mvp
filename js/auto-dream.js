@@ -14,18 +14,20 @@ export class AutoDream {
   }
 
   // 判断是否应该触发 Auto Dream
-  async shouldTrigger() {
+  async shouldTrigger(day = null) {
     const files = await this.fm.listFiles();
-    const dietFiles = files.filter(f => f.path.startsWith('diet/'));
-    const chatFiles = files.filter(f => f.path.startsWith('chat/'));
+    const before = day ? `${day}.md` : '\uffff';
+    const dietFiles = files.filter(f => f.path.startsWith('diet/') && f.path.slice(5) <= before);
+    const chatFiles = files.filter(f => f.path.startsWith('chat/') && f.path.slice(5) <= before);
 
     // 触发条件：饮食记录 >= 7 天 或 对话摘要 >= 7 天
     const dietCount = dietFiles.length;
     const chatCount = chatFiles.length;
 
     // 检查是否已有本周周报
-    const weekNum = this._getWeekNumber(new Date());
-    const year = new Date().getFullYear();
+    const date = day ? new Date(day + 'T12:00:00') : new Date();
+    const weekNum = this._getWeekNumber(date);
+    const year = date.getFullYear();
     const weekReportPath = `insights/${year}-W${String(weekNum).padStart(2, '0')}.md`;
     const existingReport = await this.fm.readFile(weekReportPath);
 
@@ -55,7 +57,7 @@ export class AutoDream {
     results.monthlyReport = await this.generateMonthlyReport(currentDate);
 
     // 3. 分析模式
-    results.patterns = await this.analyzePatterns();
+    results.patterns = await this.analyzePatterns(currentDate);
 
     // 4. 更新 INDEX.md
     results.indexMaintained = await this.maintainInsightsIndex();
@@ -140,9 +142,9 @@ export class AutoDream {
   }
 
   // 分析长期模式
-  async analyzePatterns() {
+  async analyzePatterns(day = null) {
     const files = await this.fm.listFiles();
-    const dietFiles = files.filter(f => f.path.startsWith('diet/'));
+    const dietFiles = files.filter(f => f.path.startsWith('diet/') && (!day || f.path <= `diet/${day}.md`));
 
     if (dietFiles.length < 5) {
       return { path: null, message: '数据不足，至少需要 5 天记录才能分析模式' };

@@ -52,7 +52,14 @@ export class ChatManager {
       date: this.currentDate,
       history: this.history
     };
-    await this.fm.writeFile(this.historyKey, JSON.stringify(data));
+    const content = JSON.stringify(data);
+    await this.fm.updateFiles([this.historyKey], current => {
+      try {
+        const saved = JSON.parse(current[this.historyKey]);
+        if (saved?.date > data.date) return {};
+      } catch (_) {}
+      return { [this.historyKey]: content };
+    });
   }
 
   // 从 IndexedDB 加载对话历史

@@ -595,7 +595,7 @@ export class PetManager {
   async tickDaily(yesterdayDate) {
     const state = await this._loadState();
     if (!state) return { changed: false, becameSick: false, ranAway: false, departed: false, returned: false, postcardIntent: null, travelSummary: null };
-    if (state.lastTickDate === yesterdayDate) {
+    if (state.lastTickDate >= yesterdayDate) {
       return { changed: false, becameSick: false, ranAway: false, departed: false, returned: false, postcardIntent: null, travelSummary: null }; // 幂等：断点续跑不重复衰减
     }
     state.lastTickDate = yesterdayDate;

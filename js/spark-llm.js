@@ -116,14 +116,35 @@ export class SparkLLM {
       const body = typeof response.data === 'string' ? response.data : JSON.stringify(response.data);
       return { status: response.status, ok: response.status >= 200 && response.status < 300, body };
     }
-    const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload), signal });
-    return { status: response.status, ok: response.ok, body: await response.text() };
+    const trace = this.settlementTrace;
+    const report = (type, values = {}) => trace?.({ type, at: Date.now(), ...values });
+    report('request');
+    try {
+      const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload), signal,
+        ...(trace && globalThis.window?.settlementHost && { onNativeStage: report }) });
+      report('headers', { status: response.status, requestId: response.headers?.get('x-request-id') || response.headers?.get('request-id') });
+      const body = await response.text();
+      if (trace && response.ok) {
+        try {
+          const data = JSON.parse(body);
+          const message = data.choices?.[0]?.message;
+          if (message?.reasoning_content || data.content?.some?.(part => part.type === 'thinking')) report('output', { channel: 'reasoning' });
+          if (message?.content || data.content?.some?.(part => part.type === 'text')) report('output', { channel: 'content' });
+        } catch (_) {}
+      }
+      report(response.ok ? 'done' : 'error', { status: response.status });
+      return { status: response.status, ok: response.ok, body };
+    } catch (error) {
+      report(error.name === 'AbortError' || signal?.aborted ? 'timeout' : 'error');
+      throw error;
+    }
   }
 
   // 统一的 HTTP 请求 — 带重试机制与整体超时保护
   async _request_openai(payload, retries, timeoutMs, signal, useNativeTimeout = false) {
     const s = (typeof window !== 'undefined' && window.QINGBAN_SETTINGS) || {};
-    if (retries === undefined) retries = s.retryCount ?? 30;
+    if (retries === undefined) retries = this.settlementSignal ? 0 : s.retryCount ?? 30;
+    signal ??= this.settlementSignal;
     if (timeoutMs === undefined) timeoutMs = (s.requestTimeout || 120) * 1000;
     let lastError = null;
     signal?.throwIfAborted();
@@ -185,7 +206,8 @@ export class SparkLLM {
   // Anthropic 格式请求
   async _request_anthropic(payload, retries, timeoutMs, signal, useNativeTimeout = false) {
     const s = (typeof window !== 'undefined' && window.QINGBAN_SETTINGS) || {};
-    if (retries === undefined) retries = s.retryCount ?? 30;
+    if (retries === undefined) retries = this.settlementSignal ? 0 : s.retryCount ?? 30;
+    signal ??= this.settlementSignal;
     if (timeoutMs === undefined) timeoutMs = (s.requestTimeout || 120) * 1000;
     let lastError = null;
     signal?.throwIfAborted();

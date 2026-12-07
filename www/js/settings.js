@@ -37,6 +37,7 @@ const DEFAULT_SETTINGS = {
     eveningTime: '21:30'
   },
   settlement: {                   // 每日结算步骤开关（凌晨跨天时按此跳过被关闭的步骤）
+    nightly: true,                // Android 锁屏时由系统调度
     dailySummary: true,           // 保存昨日对话摘要（chat/{昨日}.md）
     integrityCheck: true,         // 数据完整性检查（LLM 审查遗漏）
     habitRefresh: true,           // 增量刷新习惯总结

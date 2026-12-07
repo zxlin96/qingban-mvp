@@ -3451,6 +3451,10 @@ html, body {
 .habit-trace-timing {
   color: var(--muted);
 }
+#settlementSchedule {
+  white-space: pre-line;
+}
+
 .habit-trace-block {
   margin-top: 10px;
   background: var(--bg2);
