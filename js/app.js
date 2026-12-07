@@ -3,7 +3,7 @@
 
 // ===== 版本号 =====
 // 每次发布修改版本号，App 启动时显示在顶栏，点击可查看 CHANGELOG
-const APP_VERSION = '3.42.1';
+const APP_VERSION = '3.42.2';
 const APP_VERSION_DATE = '2026-12-07';
 // 暴露版本到全局：启动诊断横幅据此判断新包是否真的加载到了最新代码
 window.__qbVersion = APP_VERSION;
@@ -27,6 +27,10 @@ const DRAFT_KEY = '.meta/daily-draft.json';
 const THEME_UPGRADE_KEY = 'qingban-theme-upgrade-335';
 
 const CHANGELOG = [
+  {
+    ver: '3.42.2', date: '2026-12-07',
+    items: ['宠物移到聊天快捷栏中间，打卡移到「更多功能」菜单']
+  },
   {
     ver: '3.42.1', date: '2026-12-07',
     items: [
@@ -3228,8 +3232,11 @@ ${habits}
       this.runAutoDream();
     });
 
-    // 打卡面板
-    document.getElementById('habitBtn').addEventListener('click', () => this.showHabitPanel());
+    // 更多功能菜单打开打卡面板
+    document.getElementById('menuHabit').addEventListener('click', () => {
+      setMenuOpen(false);
+      this.showHabitPanel();
+    });
     document.getElementById('closeHabit').addEventListener('click', () => {
       document.getElementById('habitOverlay').style.display = 'none';
     });
@@ -3294,11 +3301,8 @@ ${habits}
       });
     });
 
-    // 更多菜单打开宠物面板
-    document.getElementById('quickPetBtn').addEventListener('click', () => {
-      setMenuOpen(false);
-      this.showPetPanel();
-    });
+    // 聊天快捷栏打开宠物面板
+    document.getElementById('quickPetBtn').addEventListener('click', () => this.showPetPanel());
     document.getElementById('closePet').addEventListener('click', () => {
       document.getElementById('petOverlay').style.display = 'none';
     });
