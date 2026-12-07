@@ -27,3 +27,9 @@ test('从旧结算恢复时按名称找回步骤 ID，并保留重复记录中�
   assert.equal(steps[3].error, undefined);
   assert.deepEqual(restoreSettlementSteps(steps), steps);
 });
+
+test('重开结算页时保留习惯补齐状态和待处理数', () => {
+  const steps = restoreSettlementSteps([{ id: 'habitRefresh', status: 'deferred', note: '还有 17 天待处理' }]);
+  assert.equal(steps[0].status, 'deferred');
+  assert.equal(steps[0].note, '还有 17 天待处理');
+});

@@ -101,6 +101,60 @@ test('非流式调用在直连和本地代理保留模型的截断原因', async
   }
 });
 
+test('只给 DeepSeek 官方的习惯请求关闭思考和启用 JSON，补试可回到普通输出', async () => {
+  const previousFetch = globalThis.fetch;
+  const previousConfig = window.QINGBAN_CONFIG;
+  const requests = [];
+  const ctx = { task: 'habit_refresh', retries: 0, requestTimeoutMs: 1000 };
+  globalThis.fetch = async (url, options) => {
+    requests.push({ url, payload: JSON.parse(options.body) });
+    return jsonResponse({ choices: [{ message: { content: '{}' } }], content: [{ type: 'text', text: '{}' }] });
+  };
+  try {
+    window.QINGBAN_CONFIG = { ...previousConfig, baseURL: 'https://api.deepseek.com', apiFormat: 'openai' };
+    const service = new SparkLLM();
+    await service.chat(TEXT_MESSAGES, null, ctx);
+    await service.chat(TEXT_MESSAGES, null, { ...ctx, plainFormat: true });
+    await service.chat(TEXT_MESSAGES, null, { retries: 0 });
+    window.QINGBAN_CONFIG.baseURL = 'https://api.deepseek.com.example.test/v1';
+    await service.chat(TEXT_MESSAGES, null, ctx);
+    window.QINGBAN_CONFIG = { ...previousConfig, baseURL: 'https://api.deepseek.com/anthropic', apiFormat: 'anthropic' };
+    await service.chat(TEXT_MESSAGES, null, ctx);
+  } finally {
+    window.QINGBAN_CONFIG = previousConfig;
+    globalThis.fetch = previousFetch;
+  }
+  assert.deepEqual(requests[0].payload.thinking, { type: 'disabled' });
+  assert.deepEqual(requests[0].payload.response_format, { type: 'json_object' });
+  assert.deepEqual(requests[1].payload.thinking, { type: 'disabled' });
+  for (const { payload } of requests.slice(1)) assert.equal(payload.response_format, undefined);
+  assert.equal(requests[2].payload.thinking, undefined);
+  assert.equal(requests[3].payload.thinking, undefined);
+  assert.deepEqual(requests[4].payload.thinking, { type: 'disabled' });
+});
+
+test('Android 习惯刷新把超时交给原生请求并回传 HTTP 状态', async () => {
+  const previous = window.Capacitor;
+  const calls = [];
+  let response = { status: 200, data: { choices: [{ message: { content: '{"observations":[]}' } }] } };
+  try {
+    window.Capacitor = { getPlatform: () => 'android',
+      Plugins: { CapacitorHttp: { request: async options => { calls.push(options); return response; } } },
+    };
+    const service = new SparkLLM();
+    const context = { task: 'habit_refresh', retries: 0, requestTimeoutMs: 120000 };
+    assert.equal((await service.chat(TEXT_MESSAGES, null, context)).content, '{"observations":[]}');
+    assert.equal(calls[0].connectTimeout, 15000);
+    assert.equal(calls[0].readTimeout, 120000);
+    assert.deepEqual(calls[0].data.messages, TEXT_MESSAGES);
+    response = { status: 429, data: '{"error":{"message":"限流"}}' };
+    await assert.rejects(service.chat(TEXT_MESSAGES, null, context), error => error.status === 429 && /限流/.test(error.message));
+    assert.equal(calls.length, 2);
+  } finally {
+    window.Capacitor = previous;
+  }
+});
+
 describe('格式转换（OpenAI → Anthropic）', () => {
   test('_hasImages 检测数组 content 中的图片', () => {
     const svc = new SparkLLM();

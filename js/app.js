@@ -3,7 +3,7 @@
 
 // ===== 版本号 =====
 // 每次发布修改版本号，App 启动时显示在顶栏，点击可查看 CHANGELOG
-const APP_VERSION = '3.41.3';
+const APP_VERSION = '3.41.4';
 const APP_VERSION_DATE = '2026-12-07';
 // 暴露版本到全局：启动诊断横幅据此判断新包是否真的加载到了最新代码
 window.__qbVersion = APP_VERSION;
@@ -15,6 +15,14 @@ const DRAFT_KEY = '.meta/daily-draft.json';
 const THEME_UPGRADE_KEY = 'qingban-theme-upgrade-335';
 
 const CHANGELOG = [
+  {
+    ver: '3.41.4', date: '2026-12-07',
+    items: [
+      '习惯刷新给每个日期独立的等待时间，超时日期留待重试，其他日期仍可保存',
+      '昨日结算可点「继续补齐」，沿用已保存进度，限流时暂停本轮',
+      'Android 习惯请求使用原生连接和读取超时，DeepSeek 官方习惯请求使用非思考模式'
+    ]
+  },
   {
     ver: '3.41.3', date: '2026-12-07',
     items: [
@@ -1325,34 +1333,35 @@ class App {
   }
 
   // 断点续跑（层3）：上次结算被中断（live 状态已是今天），恢复后台队列并跳过已完成步骤
-  _resumeRolloverPending(pending) {
+  _resumeRolloverPending(pending, { retryHabits = false } = {}) {
     if (!this._settlementGate.claim()) return;
     this._rolloverBgActive = true;
     this._rolloverPending = pending;
     this._showRolloverStrip();
-    this.showNewDayWelcomeQuick();
-    this._runRolloverQueueInBackground();
+    if (!retryHabits) this.showNewDayWelcomeQuick();
+    this._runRolloverQueueInBackground({ retryHabits });
   }
 
-  _runRolloverQueueInBackground() {
+  _runRolloverQueueInBackground({ retryHabits = false } = {}) {
     const pending = this._rolloverPending;
     // 不阻塞调用方：后台顺序执行，逐步更新状态条
     (async () => {
       let failed = false;
       try {
-        await this.handleDayRollover(pending.date, pending.history || []);
+        await this.handleDayRollover(pending.date, pending.history || [], { retryHabits });
         // 设置或周度触发条件可能已变化。保留完成记录，清理本轮未再安排的旧待办。
         pending.queue.steps = pending.queue.steps.filter(step => step.status === 'done' || this._rolloverAttemptedSteps.has(step.id));
         await this._persistRolloverQueue();
         // 收尾：固定记忆文件可能已被后台步骤更新（learned-habits 等），失效 KV 前缀缓存
         this.llmService._fixedFiles.forEach((p) => this.llmService._invalidatePrefixCache(p));
-        failed = (pending.queue.steps || []).some((s) => s.status === 'error');
+        failed = pending.queue.steps.some(s => s.status === 'error' || s.status === 'deferred');
         // 全部成功才清除断点文件；有失败时保留供自动重试 / 下次打开续跑
         if (!failed) {
           try { await this.fm.deleteFile(ROLLOVER_PENDING_KEY); } catch (_) {}
         }
         this._finishRolloverStrip();
         // 用户还没开始聊 → 发完整新一天问候（含昨日总结）；已聊过且全部成功 → 轻提示
+        if (retryHabits) return;
         if (this.chatManager.history.length === 0) {
           await this._withTimeout(this.showNewDayWelcomeFull(), 15000, 'showNewDayWelcomeFull');
         } else if (!failed) {
@@ -1366,6 +1375,7 @@ class App {
         this._settlementGate.release();
         this._rolloverBgActive = false;
         this._dayRolloverDone = true;
+        if (this._rolloverDetailOpen) this._renderRolloverDetail();
         // 夜间失败自愈：4:00-9:00 窗口内 15 分钟后自动重跑失败步骤（整夜至多 2 轮）
         if (failed) {
           const scheduled = this._settlementGate.scheduleRetry(() => {
@@ -1455,10 +1465,15 @@ class App {
     if (!strip) return;
     const steps = (this._rolloverPending && this._rolloverPending.queue.steps) || [];
     const errorDetail = explicitError || steps.filter((s) => s.status === 'error').map((s) => s.label).join('、');
+    const deferred = steps.some(s => s.status === 'deferred');
     const el = document.getElementById('rolloverStripText');
     if (errorDetail) {
       strip.classList.add('error');
       if (el) el.textContent = '⚠️ 昨日结算部分失败，点击查看';
+      return;
+    }
+    if (deferred) {
+      if (el) el.textContent = '🌙 习惯总结还有记录待补齐，点击查看';
       return;
     }
     strip.classList.add('done');
@@ -1488,7 +1503,9 @@ class App {
           : s.note
             ? `<div class="rollover-detail-sub">${escapeHtml(s.note)}</div>`
             : '';
-        return `<div class="rollover-detail-row"><span class="rollover-detail-icon">${icon(s.status)}</span><div class="rollover-detail-body"><div>${escapeHtml(s.label)}</div>${sub}</div></div>`;
+        const retry = s.id === 'habitRefresh' && ['error', 'deferred'].includes(s.status) && !this._rolloverBgActive
+          ? '<button class="btn" data-rollover-retry-habits type="button">继续补齐</button>' : '';
+        return `<div class="rollover-detail-row"><span class="rollover-detail-icon">${icon(s.status)}</span><div class="rollover-detail-body"><div>${escapeHtml(s.label)}</div>${sub}${retry}</div></div>`;
       })
       .join('');
   }
@@ -1548,7 +1565,7 @@ class App {
   // 昨日摘要（从快照生成） → 数据完整性检查 → 学习习惯 → 打卡报告 → 周度总结/AI周报(条件)
   // → 记忆快照 → 重建索引 → 提醒刷新 → Auto Dream
   // v3.10.0 起：日期切换与清空历史已移到前台（_startDayRollover），此处不再操作 live 状态
-  async handleDayRollover(yesterdayDate, yesterdayHistory = []) {
+  async handleDayRollover(yesterdayDate, yesterdayHistory = [], { retryHabits = false } = {}) {
     const cfg = { ...window.QINGBAN_SETTINGS?.settlement };
     const setlOn = (key) => cfg[key] !== false;
 
@@ -1580,22 +1597,6 @@ class App {
         }
       } else {
         this._updateRolloverStep('integrityCheck', 'done');
-      }
-    }
-
-    // 步骤 3: 增量刷新习惯总结，失败时保留待处理日期。
-    if (setlOn('habitRefresh') && this._beginRolloverStep('habitRefresh')) {
-      if (this.profileLearner) {
-        try {
-          const result = await this.profileLearner.refreshHabits(21, yesterdayDate, { incremental: true });
-          if (!result.success) throw new Error(result.summary);
-          this._updateRolloverStep('habitRefresh', 'done', null, result.summary);
-        } catch (e) {
-          console.error('[DayRollover] 习惯刷新失败:', e.message);
-          this._updateRolloverStep('habitRefresh', 'error', e.message);
-        }
-      } else {
-        this._updateRolloverStep('habitRefresh', 'done');
       }
     }
 
@@ -1733,6 +1734,17 @@ class App {
       } catch (e) {
         console.error('[DayRollover] 心境裁定失败（跳过）:', e.message);
         this._updateRolloverStep('cultMood', 'error', e.message);
+      }
+    }
+
+    // 先落盘打卡和宠物等状态，再补习惯证据。周度总结可使用刚更新的档案。
+    if (setlOn('habitRefresh') && this._beginRolloverStep('habitRefresh')) {
+      try {
+        const result = await this.profileLearner?.refreshHabits(21, yesterdayDate, { incremental: true, forceRetry: retryHabits });
+        if (result && !result.success && !result.busy) this._updateRolloverStep('habitRefresh', 'error', result.summary);
+        else this._updateRolloverStep('habitRefresh', result?.deferred ? 'deferred' : 'done', null, result?.summary);
+      } catch (error) {
+        this._updateRolloverStep('habitRefresh', 'error', error.message);
       }
     }
 
@@ -2795,6 +2807,11 @@ ${habits}
 
     // 跨天结算状态条 + 步骤明细弹窗
     document.getElementById('rolloverStrip').addEventListener('click', () => this._openRolloverDetail());
+    document.getElementById('rolloverDetailList').addEventListener('click', e => {
+      if (e.target.closest('[data-rollover-retry-habits]') && !this._rolloverBgActive && this._rolloverPending) {
+        this._resumeRolloverPending(this._rolloverPending, { retryHabits: true });
+      }
+    });
     document.getElementById('closeRollover').addEventListener('click', () => {
       document.getElementById('rolloverOverlay').style.display = 'none';
       this._rolloverDetailOpen = false;
@@ -4236,7 +4253,9 @@ ${habits}
     try {
       const result = await this.profileLearner.refreshHabits(21, this.chatManager.currentDate);
 
-      if (result.success) {
+      if (result.busy) {
+        this.showToast('习惯刷新进行中', result.summary, 'info');
+      } else if (result.success) {
         this.addMessage('assistant', result.summary);
         await this.renderFileTree();
         this.showToast('习惯复核完成', result.summary, 'success');

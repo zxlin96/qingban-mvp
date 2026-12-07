@@ -8,12 +8,13 @@ import {
 const BATCH_DAYS = 3;
 const AUTO_INPUT_TOKENS = 2800;
 const AUTO_CANDIDATES = 12;
-const AUTO_TIMEOUT_MS = 60000;
+const AUTO_TIMEOUT_MS = 120000;
+const RETRY_DELAY_MS = 15 * 60 * 1000;
 const FORMAT_RETRY_PROMPT = '\n上次输出未能读取。请直接返回一个完整的 observations JSON 对象，使用简短主题和最短可核对原句，不添加解释。没有可核对观察时返回 {"observations":[]}。';
 const FORMAT_RETRY_TOKENS = estimateTokens(FORMAT_RETRY_PROMPT);
 
 function isConnectionInterrupted(error) {
-  return /^(unexpected end of stream|connection reset|socket hang up|failed to fetch|networkerror|network request failed)/i
+  return /^(unexpected end of stream|connection reset|socket hang up|failed to fetch|failed to connect|unable to resolve host|networkerror|network request failed)/i
     .test(error?.message ?? error);
 }
 
@@ -23,13 +24,13 @@ const SYSTEM_PROMPT = `你只负责从给定日期的用户原话或对话摘要
 输出 JSON 对象 {"observations":[{"id":"仅匹配已知条目时填写","section":"分组","topic":"主题","date":"材料日期","quote":"该日期材料中的逐字片段"}]}。
 分组只能为：${HABIT_SECTIONS.join('、')}。逐字片段最多120字，包含足够证据。每条只对应一个日期；没有证据返回 {"observations":[]}。只输出 JSON。`;
 
-function chatArchivePaths(files, through, after) {
+function chatArchivePaths(files, through, after, retries = {}) {
   const paths = new Map();
   for (const { path } of files) {
     const match = /^(archive\/)?chat\/(\d{4}-\d\d-\d\d)\.md$/.exec(path);
     if (!match) continue;
     const [, archived, date] = match;
-    if (date <= after || date > through || moveDate(date, 0) !== date) continue;
+    if ((date <= after && !Object.hasOwn(retries, date)) || date > through || moveDate(date, 0) !== date) continue;
     if (!archived || !paths.has(date)) paths.set(date, path);
   }
   return [...paths].sort(([a], [b]) => a.localeCompare(b));
@@ -53,6 +54,20 @@ function observedStatement(text, quote) {
 }
 
 class HabitResponseError extends Error {}
+class HabitModelTimeout extends Error {}
+const invalidHabitResponse = error => error instanceof HabitResponseError || error instanceof SyntaxError;
+
+function habitFailure(error) {
+  if (isConnectionInterrupted(error)) return '模型连接中断，本批记录待下次刷新';
+  if (error?.status === 429) return '模型服务限流（429），待额度恢复后继续';
+  if (error instanceof SyntaxError) return '模型服务返回了无效的响应，本批记录待下次刷新';
+  return String(error?.message ?? error);
+}
+
+function canDeferDate(error, stage) {
+  return stage.startsWith('等待') && !error?.status && (invalidHabitResponse(error) || error instanceof HabitModelTimeout
+    || /timed? ?out|请求超时/i.test(String(error?.message ?? error)));
+}
 
 // 提取完整的 JSON 对象，允许代码围栏和前后说明，忽略字符串中的花括号。
 function* jsonObjects(text) {
@@ -98,6 +113,7 @@ function parseObservations(response, records, candidates) {
     observations = result.observations;
   }
   if (!observations) throw new HabitResponseError('模型返回的习惯观察格式有误，本批记录待下次刷新');
+  let verified = 0;
   const valid = observations.flatMap(item => {
     const { id, section, topic, date, quote } = item || {};
     const source = records.find(record => record.date === date);
@@ -105,11 +121,13 @@ function parseObservations(response, records, candidates) {
       || typeof quote !== 'string' || !quote.trim() || quote.length > 120
       || !source?.text.includes(quote.trim())
       || (id && !candidates.some(candidate => candidate.id === id && candidate.section === section))) {
-      throw new Error('习惯观察缺少可核对的日期、主题或依据');
+      return [];
     }
+    verified++;
     if (!observedStatement(source.text, quote.trim())) return [];
     return [{ id, section, topic: topic.trim(), date, quote: quote.trim() }];
   });
+  if (observations.length && !verified) throw new HabitResponseError('习惯观察缺少可核对的日期、主题或依据');
   return valid.sort((a, b) => a.date.localeCompare(b.date));
 }
 
@@ -119,62 +137,76 @@ export class ProfileLearner {
     this.llm = llm;
   }
 
-  async refreshHabits(days = 21, baseDate, { incremental = false, timeoutMs = incremental ? AUTO_TIMEOUT_MS : 150000 } = {}) {
+  async refreshHabits(days = 21, baseDate, { incremental = false, timeoutMs, forceRetry = false } = {}) {
+    if (this._refreshingHabits) {
+      return { success: false, busy: true, deferred: true, summary: '已有习惯刷新正在进行' };
+    }
     const now = new Date();
     const date = baseDate || localHabitDate(now);
-    const controller = new AbortController();
+    const configuredMs = (Number(globalThis.window?.QINGBAN_SETTINGS?.requestTimeout) || 0) * 1000;
+    timeoutMs ??= incremental ? Math.min(180000, Math.max(AUTO_TIMEOUT_MS, configuredMs)) : 150000;
     const stats = { mode: incremental ? 'incremental' : 'manual', days: 0, inputTokens: 0, stage: '读取对话摘要' };
-    let timer;
+    this._refreshingHabits = true;
     try {
-      const result = await Promise.race([
-        new Promise((_, reject) => {
-          timer = setTimeout(() => {
-            const error = new Error(`习惯刷新超时（${Math.round(timeoutMs / 1000)} 秒，${stats.stage}）`);
-            controller.abort(error);
-            reject(error);
-          }, timeoutMs);
-        }),
-        this._refresh(days, date, incremental, controller.signal, stats),
-      ]);
-      stats.status = result.skipped ? 'skipped' : 'success';
+      const result = await this._refresh(days, date, { incremental, forceRetry, timeoutMs, stats });
+      stats.status = result.deferred ? 'deferred' : result.skipped ? 'skipped' : 'success';
       stats.remainingDays = result.remainingDays;
       return result;
     } catch (err) {
-      stats.status = controller.signal.aborted ? 'timeout' : 'error';
-      const summary = isConnectionInterrupted(err)
-        ? '模型连接中断，本批记录待下次刷新'
-        : String(err?.message ?? err);
+      stats.status = err instanceof HabitModelTimeout ? 'timeout' : 'error';
+      const summary = habitFailure(err);
       const progress = stats.days ? `，已保存 ${stats.days} 天的进度，${stats.remainingDays} 天待处理` : '';
       return { success: false, summary: summary + progress, daysAnalyzed: stats.days, remainingDays: stats.remainingDays };
     } finally {
-      clearTimeout(timer);
-      console.info('[习惯刷新]', { ...stats, elapsedMs: Date.now() - now.getTime() });
+      this._refreshingHabits = false;
+      console.info('[习惯刷新]', JSON.stringify({ ...stats, elapsedMs: Date.now() - now.getTime() }));
     }
   }
 
-  async _refresh(days, date, incremental, signal, stats) {
+  async _refresh(days, date, { incremental, forceRetry, timeoutMs, stats }) {
     if (!moveDate(date, 0)) throw new Error('习惯刷新日期无效');
     let original = readHabitArchive(await this.fm.readFile(LEARNED_HABITS_PATH));
-    const after = incremental && original.processedThrough ? original.processedThrough : moveDate(date, -days);
-    const paths = chatArchivePaths(await this.fm.listFiles(), date, after);
+    const retries = incremental ? original.habitRetry || {} : {};
+    const after = incremental && (original.habitScannedThrough || original.processedThrough) || moveDate(date, -days);
+    const paths = chatArchivePaths(await this.fm.listFiles(), date, after, retries);
     const skipped = (summary, remainingDays = 0) => ({ success: true, skipped: true, summary, daysAnalyzed: 0, remainingDays });
     if (!paths.length) return skipped('无新对话摘要');
     const sinceLastRun = original.settledOn && date <= moveDate(original.settledOn, 1);
-    if (incremental && (date === original.settledOn || sinceLastRun && !original.backlog && paths.length <= BATCH_DAYS)) {
+    if (incremental && !forceRetry && !original.backlog && sinceLastRun && paths.length <= BATCH_DAYS) {
       return skipped('尚未到下一次刷新时间', paths.length);
     }
 
-    // 自动刷新仍最多推进三天，每天核验并保存后再请求下一天。
-    const batches = incremental ? paths.slice(0, BATCH_DAYS).map(path => [path]) : [paths.slice(0, days)];
+    const fresh = paths.filter(([day]) => !Object.hasOwn(retries, day));
+    const now = Date.now();
+    const ready = paths.filter(([day]) => Object.hasOwn(retries, day) && (forceRetry || (retries[day]?.retryAt || 0) <= now));
+    // 先给一个旧失败日期机会，剩余位优先用于尚未尝试的日期。
+    const batches = incremental ? [...ready.slice(0, 1), ...fresh, ...ready.slice(1)].slice(0, BATCH_DAYS).map(path => [path])
+      : [paths.slice(0, days)];
     stats.remainingDays = paths.length;
+    if (!batches.length) {
+      return { success: true, deferred: true, daysAnalyzed: 0, remainingDays: paths.length,
+        summary: `${paths.length} 天等待重试（最早 ${paths[0][0]}），也可点「继续补齐」` };
+    }
     let changes = 0;
+    const failed = [];
     for (const [index, batch] of batches.entries()) {
       const progress = incremental ? {
         date: batch[0][0],
         remainingDays: stats.remainingDays - batch.length,
         endOfRun: index === batches.length - 1,
       } : null;
-      const result = await this._refreshBatch({ batch, original, date, progress, signal, stats });
+      let result;
+      try {
+        result = await this._runBatch({ batch, original, date, progress, stats }, timeoutMs);
+      } catch (error) {
+        if (!progress || !canDeferDate(error, stats.stage)) throw error;
+        failed.push({ date: progress.date, summary: habitFailure(error) });
+        // 仅记入重试队列。超时请求的迟到结果仍由原信号拦截。
+        result = await this._saveBatch({ original, date, progress, deferred: true });
+        if (!result) return skipped('本批记录已由另一次结算处理', stats.remainingDays);
+        original = result.state;
+        continue;
+      }
       if (!result) return skipped('本批记录已由另一次结算处理');
       original = result.state;
       changes += result.changes;
@@ -182,11 +214,33 @@ export class ProfileLearner {
       stats.remainingDays -= batch.length;
     }
     const pending = stats.remainingDays ? `，另有 ${stats.remainingDays} 天待处理` : '';
-    return { success: true, daysAnalyzed: stats.days, changes, remainingDays: stats.remainingDays,
-      summary: `已检查 ${stats.days} 天记录，补充 ${changes} 条习惯证据${pending}` };
+    const failure = failed.length ? `。${failed.map(item => item.date + ' · ' + item.summary).join('。')}` : '';
+    const summary = `已检查 ${stats.days} 天记录，补充 ${changes} 条习惯证据${pending}${failure}`;
+    return { success: !failed.length, deferred: incremental && stats.remainingDays > 0, daysAnalyzed: stats.days,
+      changes, remainingDays: stats.remainingDays, summary };
   }
 
-  async _refreshBatch({ batch, original, date, progress, signal, stats }) {
+  async _runBatch(batch, timeoutMs) {
+    const controller = new AbortController();
+    const deadline = Date.now() + timeoutMs;
+    let timer;
+    try {
+      return await Promise.race([
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            const error = new HabitModelTimeout(`习惯刷新超时（${Math.round(timeoutMs / 1000)} 秒，${batch.stats.stage}）`);
+            controller.abort(error);
+            reject(error);
+          }, timeoutMs);
+        }),
+        this._refreshBatch({ ...batch, signal: controller.signal, deadline }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async _refreshBatch({ batch, original, date, progress, signal, deadline, stats }) {
     stats.stage = '读取对话摘要';
     signal.throwIfAborted();
     const records = [];
@@ -232,41 +286,62 @@ export class ProfileLearner {
       prepareInput();
       stats.stage = progress ? `等待 ${progress.date} 的模型回复` : '等待模型回复';
       const context = { task: 'habit_refresh', signal, retries: 0, maxOutputTokens: 4096 };
-      const read = async (requestMessages) => {
+      const read = async (requestMessages, plainFormat = false) => {
         stats.inputTokens += requestMessages.reduce((total, message) => total + estimateTokens(message.content), 0);
-        const response = await this.llm.chat(requestMessages, null, context);
+        const response = await this.llm.chat(requestMessages, null, {
+          ...context, plainFormat, requestTimeoutMs: Math.max(1, deadline - Date.now()),
+        });
         signal.throwIfAborted();
         return parseObservations(response, records, candidates);
       };
       try {
         observations = await read(messages);
       } catch (error) {
-        const formatError = error instanceof HabitResponseError;
-        if (stats.retried || !formatError && !isConnectionInterrupted(error)) throw error;
+        const formatError = invalidHabitResponse(error);
+        const transient = isConnectionInterrupted(error) || [502, 503, 504].includes(error?.status);
+        if (stats.retried || !formatError && !transient) throw error;
         signal.throwIfAborted();
         stats.retried = true;
         const retryMessages = formatError
           ? [{ ...messages[0], content: SYSTEM_PROMPT + FORMAT_RETRY_PROMPT }, messages[1]]
           : messages;
-        observations = await read(retryMessages);
+        observations = await read(retryMessages, formatError);
       }
     }
 
     stats.stage = '保存已核验的习惯观察';
+    return this._saveBatch({ original, date, progress, signal, sourceFiles, observations });
+  }
+
+  async _saveBatch({ original, date, progress, signal, sourceFiles = new Map(), observations = [], deferred = false }) {
     let changes = 0;
     let state;
     await this.fm.updateFiles([LEARNED_HABITS_PATH, ...sourceFiles.keys()], current => {
-      signal.throwIfAborted();
+      signal?.throwIfAborted();
       const latest = readHabitArchive(current[LEARNED_HABITS_PATH]);
-      if (progress && latest.processedThrough !== original.processedThrough) return {};
+      if (progress && (latest.habitScannedThrough !== original.habitScannedThrough
+        || latest.processedThrough !== original.processedThrough
+        || JSON.stringify(latest.habitRetry) !== JSON.stringify(original.habitRetry))) return {};
       if ([...sourceFiles].some(([path, content]) => current[path] !== content)) {
         throw new Error('刷新期间对话摘要已变更，请稍后重试');
       }
       changes = mergeHabitObservations(latest, observations);
       if (progress) {
-        latest.processedThrough = progress.date;
+        const retry = latest.habitRetry ||= {};
+        if (deferred) {
+          const attempts = Math.min(8, (retry[progress.date]?.attempts || 0) + 1);
+          const cooldown = Math.min(24 * 60 * 60 * 1000, RETRY_DELAY_MS * 2 ** (attempts - 1));
+          retry[progress.date] = { attempts, retryAt: Date.now() + cooldown };
+        } else {
+          delete retry[progress.date];
+        }
+        const scanned = latest.habitScannedThrough || latest.processedThrough || '';
+        latest.habitScannedThrough = scanned < progress.date ? progress.date : scanned;
+        const hasRetries = Object.keys(retry).length > 0;
+        // 旧版游标只在所有已扫描日期补齐后更新；新版可独立恢复中间的失败日期。
+        if (!hasRetries) latest.processedThrough = latest.habitScannedThrough;
         if (progress.endOfRun) latest.settledOn = date;
-        latest.backlog = progress.remainingDays > 0;
+        latest.backlog = hasRetries || progress.remainingDays > 0;
       }
       state = latest;
       return { [LEARNED_HABITS_PATH]: renderHabitArchive(state, date) };

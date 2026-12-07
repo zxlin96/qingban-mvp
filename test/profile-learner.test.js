@@ -43,6 +43,7 @@ test('首次忽略旧结算日期，先补最早三天，后续补积压并恢�
   });
 
   const first = await run(learner, '2026-12-06');
+  assert.equal(first.deferred, true);
   assert.equal(first.remainingDays, 2);
   assert.deepEqual(calls.map(call => call.records.map(record => record.date)), [
     ['2026-12-01'], ['2026-12-02'], ['2026-12-03'],
@@ -50,7 +51,6 @@ test('首次忽略旧结算日期，先补最早三天，后续补积压并恢�
   assert.match(calls[1].records[0].text, /^正式摘要/);
   assert.ok(calls.every(call => call.tokens <= 2800));
   assert.equal(readHabitArchive(await fm.readFile(LEARNED_HABITS_PATH)).processedThrough, '2026-12-03');
-  assert.equal((await run(learner, '2026-12-06')).skipped, true);
   assert.equal((await run(learner, '2026-12-07')).remainingDays, 0);
   assert.deepEqual(calls.slice(3).map(call => call.records[0].date), ['2026-12-04', '2026-12-06']);
 
@@ -61,7 +61,7 @@ test('首次忽略旧结算日期，先补最早三天，后续补积压并恢�
   assert.equal(calls.length, 7);
 });
 
-test('后一天超时也保留前一天证据，重跑从第一条未处理摘要继续', async () => {
+test('超时日期持久化，前后日期照常保存，点继续只补失败日期', async () => {
   const first = '2026-12-04';
   const second = '2026-12-05';
   const third = '2026-12-06';
@@ -78,26 +78,34 @@ test('后一天超时也保留前一天证据，重跑从第一条未处理摘�
 
   const partial = await run(learner, third, { timeoutMs: 50 });
   assert.equal(partial.success, false);
-  assert.equal(partial.daysAnalyzed, 1);
-  assert.equal(partial.remainingDays, 2);
-  assert.match(partial.summary, /等待 2026-12-05 的模型回复.*已保存 1 天的进度/);
-  assert.equal(calls[0].context.signal, calls[1].context.signal);
+  assert.equal(partial.daysAnalyzed, 2);
+  assert.equal(partial.remainingDays, 1);
+  assert.match(partial.summary, /已检查 2 天.*等待 2026-12-05 的模型回复/);
+  assert.notEqual(calls[0].context.signal, calls[1].context.signal);
+  assert.notEqual(calls[1].context.signal, calls[2].context.signal);
+  assert.ok(calls[2].context.requestTimeoutMs > 0);
   assert.equal(calls[1].context.signal.aborted, true);
   const content = await fm.readFile(LEARNED_HABITS_PATH);
   const progress = readHabitArchive(content);
   assert.equal(progress.processedThrough, first);
-  assert.equal(progress.settledOn, null);
+  assert.equal(progress.habitScannedThrough, third);
+  assert.equal(progress.habitRetry[second].attempts, 1);
   assert.equal(progress.backlog, true);
-  assert.deepEqual(progress.entries[0].evidence.map(item => item.date), [first]);
+  assert.deepEqual(progress.entries[0].evidence.map(item => item.date), [first, third]);
 
   completeLate([{ section: '运动规律', topic, quote: evidence, date: second }]);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(await fm.readFile(LEARNED_HABITS_PATH), content);
-  assert.equal((await run(learner, third)).daysAnalyzed, 2);
-  assert.deepEqual(calls.map(call => call.records[0].date), [first, second, second, third]);
+  assert.equal((await run(learner, third)).deferred, true);
+  assert.equal(calls.length, 3);
+  const resumed = new ProfileLearner(fm, learner.llm);
+  assert.equal((await run(resumed, third, { forceRetry: true })).daysAnalyzed, 1);
+  assert.deepEqual(calls.map(call => call.records[0].date), [first, second, third, second]);
   const finalState = readHabitArchive(await fm.readFile(LEARNED_HABITS_PATH));
   assert.deepEqual(finalState.entries[0].evidence.map(item => item.date), [first, second, third]);
   assert.equal(finalState.settledOn, third);
+  assert.equal(finalState.processedThrough, third);
+  assert.deepEqual(finalState.habitRetry, {});
 });
 
 test('单日自动请求优先带相关旧习惯，长档案仍在输入预算内', async () => {
@@ -169,11 +177,61 @@ test('无效证据和模型失败都保留档案及待处理日期，重试能�
     return [];
   });
   assert.equal((await run(learner, '2026-12-06')).success, false);
-  assert.equal((await run(learner, '2026-12-06')).success, false);
   assert.equal(await fm.readFile(LEARNED_HABITS_PATH), legacy);
   assert.equal((await run(learner, '2026-12-06')).success, true);
   assert.deepEqual(calls.map(call => call.records[0].date), Array(3).fill('2026-12-06'));
   assert.equal(readHabitArchive(await fm.readFile(LEARNED_HABITS_PATH)).processedThrough, '2026-12-06');
+});
+
+test('一条证据无法核实时仍保存另一个有原文依据的观察', async () => {
+  const date = '2026-12-06';
+  const { fm, learner, calls } = learnerWith({ ['chat/' + date + '.md']: evidence }, () => [
+    { section: '运动规律', topic, date, quote: evidence },
+    { section: '运动规律', topic: '夜间跑步', date, quote: '我今天晚上跑步了' },
+  ]);
+  const result = await run(learner, date);
+  assert.equal(result.changes, 1);
+  assert.equal(calls.length, 1);
+  const state = readHabitArchive(await fm.readFile(LEARNED_HABITS_PATH));
+  assert.deepEqual(state.entries.map(entry => entry.topic), [topic]);
+});
+
+test('服务限流会停止本轮，后面的日期不再白白发请求', async () => {
+  const date = '2026-12-06';
+  const { fm, learner, calls } = learnerWith({
+    [LEARNED_HABITS_PATH]: legacy,
+    'chat/2026-12-04.md': evidence,
+    'chat/2026-12-05.md': evidence,
+    'chat/2026-12-06.md': evidence,
+  }, () => { throw Object.assign(new Error('Rate limit'), { status: 429 }); });
+  const result = await run(learner, date);
+  assert.match(result.summary, /429/);
+  assert.equal(result.remainingDays, 3);
+  assert.equal(calls.length, 1);
+  assert.equal(await fm.readFile(LEARNED_HABITS_PATH), legacy);
+});
+
+test('每个日期有自己的完整预算，慢但成功的前一天不会用完后一天预算', async () => {
+  const { learner, calls } = learnerWith({
+    'chat/2026-12-05.md': evidence, 'chat/2026-12-06.md': evidence,
+  }, () => new Promise(resolve => setTimeout(() => resolve([]), 75)));
+  const result = await run(learner, '2026-12-06', { timeoutMs: 125 });
+  assert.equal(result.success, true);
+  assert.equal(result.daysAnalyzed, 2);
+  assert.ok(calls.every(call => call.context.requestTimeoutMs > 100));
+});
+
+test('手动和后台同时进入时共用一个正在执行的入口', async () => {
+  let finish;
+  const { learner, calls } = learnerWith({ 'chat/2026-12-06.md': evidence }, () =>
+    new Promise(resolve => { finish = resolve; }));
+  const running = run(learner, '2026-12-06');
+  await new Promise(resolve => setImmediate(resolve));
+  const concurrent = await learner.refreshHabits(21, '2026-12-06');
+  assert.equal(concurrent.busy, true);
+  assert.equal(calls.length, 1);
+  finish([]);
+  assert.equal((await running).success, true);
 });
 
 test('拒绝计划和未完成行为作证，期间修改摘要会中止提交', async () => {
@@ -244,6 +302,7 @@ test('空正文、截断或格式有误时，原批次可补试一次并接受�
     assert.equal(calls.length, 2);
     assert.deepEqual(calls[0].records, calls[1].records);
     assert.equal(calls[0].context.signal, calls[1].context.signal);
+    assert.equal(calls[1].context.plainFormat, true);
     assert.match(calls[1].system, /上次输出未能读取/);
     assert.ok(calls[1].tokens <= 2800);
     assert.equal(readHabitArchive(await fm.readFile(LEARNED_HABITS_PATH)).processedThrough, date);
@@ -265,7 +324,10 @@ test('两次都截断或存在多份结果时保留档案和待处理日期', as
     assert.equal(result.success, false);
     assert.match(result.summary, message);
     assert.equal(calls.length, 2);
-    assert.equal(await fm.readFile(LEARNED_HABITS_PATH), legacy);
+    const state = readHabitArchive(await fm.readFile(LEARNED_HABITS_PATH));
+    assert.deepEqual(state.entries, readHabitArchive(legacy).entries);
+    assert.equal(state.processedThrough, null);
+    assert.equal(state.habitRetry[date].attempts, 1);
   }
 });
 
@@ -281,7 +343,9 @@ test('鉴权失败直接返回，超时后收到断流也不会发起重试', as
   assert.match((await run(slow.learner, '2026-12-06', { timeoutMs: 40 })).summary, /超时/);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(slow.calls.length, 1);
-  assert.equal(await slow.fm.readFile(LEARNED_HABITS_PATH), legacy);
+  const state = readHabitArchive(await slow.fm.readFile(LEARNED_HABITS_PATH));
+  assert.equal(state.processedThrough, null);
+  assert.deepEqual(state.entries, readHabitArchive(legacy).entries);
 });
 
 test('超时取消请求，忽略迟到结果并允许下次处理', async () => {
@@ -293,9 +357,11 @@ test('超时取消请求，忽略迟到结果并允许下次处理', async () =>
   assert.equal(timedOut.success, false);
   assert.match(timedOut.summary, /超时/);
   assert.equal(calls[0].context.signal.aborted, true);
-  assert.equal(await fm.readFile(LEARNED_HABITS_PATH), legacy);
+  const deferred = readHabitArchive(await fm.readFile(LEARNED_HABITS_PATH));
+  assert.equal(deferred.processedThrough, null);
+  assert.deepEqual(deferred.entries, readHabitArchive(legacy).entries);
 
-  assert.equal((await run(learner, '2026-12-06')).success, true);
+  assert.equal((await run(learner, '2026-12-06', { forceRetry: true })).success, true);
   const current = await fm.readFile(LEARNED_HABITS_PATH);
   resolveSlow([{ section: '运动规律', topic, quote: evidence, date: '2026-12-06' }]);
   await new Promise(resolve => setImmediate(resolve));

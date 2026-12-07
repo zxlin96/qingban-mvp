@@ -58,8 +58,26 @@ export class SparkLLM {
     return `${base}/chat/completions`;
   }
 
+  async _postJson(url, headers, payload, signal, nativeTimeoutMs) {
+    const capacitor = globalThis.window?.Capacitor;
+    const http = nativeTimeoutMs && capacitor?.getPlatform?.() === 'android' && capacitor.Plugins?.CapacitorHttp;
+    if (http?.request) {
+      // Android 的 fetch 桥接不向原生传递 AbortSignal，直接为这类后台请求设置原生超时。
+      const response = await http.request({
+        url, method: 'POST', headers, data: payload, responseType: 'text',
+        connectTimeout: Math.min(15000, Math.ceil(nativeTimeoutMs / 4)),
+        readTimeout: nativeTimeoutMs,
+      });
+      signal.throwIfAborted();
+      const body = typeof response.data === 'string' ? response.data : JSON.stringify(response.data);
+      return { status: response.status, ok: response.status >= 200 && response.status < 300, body };
+    }
+    const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload), signal });
+    return { status: response.status, ok: response.ok, body: await response.text() };
+  }
+
   // 统一的 HTTP 请求 — 带重试机制与整体超时保护
-  async _request_openai(payload, retries, timeoutMs, signal) {
+  async _request_openai(payload, retries, timeoutMs, signal, useNativeTimeout = false) {
     const s = (typeof window !== 'undefined' && window.QINGBAN_SETTINGS) || {};
     if (retries === undefined) retries = s.retryCount ?? 30;
     if (timeoutMs === undefined) timeoutMs = (s.requestTimeout || 120) * 1000;
@@ -77,17 +95,13 @@ export class SparkLLM {
       for (let attempt = 0; attempt <= retries; attempt++) {
         signal?.throwIfAborted();
         try {
-          const resp = await fetch(targetUrl, {
-            method: 'POST',
-            headers: {
-              'Authorization': `Bearer ${this.apiKey}`,
-              'Content-Type': 'application/json',
-              ...this._getCustomHeaders()
-            },
-            body: JSON.stringify(payload),
-            signal: controller.signal
-          });
-          const text = await resp.text();
+          const headers = {
+            'Authorization': `Bearer ${this.apiKey}`,
+            'Content-Type': 'application/json',
+            ...this._getCustomHeaders(),
+          };
+          const resp = await this._postJson(targetUrl, headers, payload, controller.signal, useNativeTimeout && timeoutMs);
+          const text = resp.body;
           if (!resp.ok) {
             let msg = text;
             try { const j = JSON.parse(text); msg = j.error?.message || j.message || text; } catch (_) {}
@@ -97,7 +111,7 @@ export class SparkLLM {
               await new Promise(r => setTimeout(r, wait));
               continue;
             }
-            throw new Error(`模型请求失败 (${resp.status}): ${String(msg).slice(0, 200)}`);
+            throw Object.assign(new Error(`模型请求失败 (${resp.status}): ${String(msg).slice(0, 200)}`), { status: resp.status });
           }
           return JSON.parse(text);
         } catch (e) {
@@ -106,7 +120,7 @@ export class SparkLLM {
           if (e.name === 'AbortError') {
             throw new Error(`请求超时（${Math.round(timeoutMs / 1000)}s 无响应），已自动取消，请重试`);
           }
-          const isNetworkError = e.message.includes('Failed to fetch') || e.message.includes('NetworkError') || e.message.includes('network');
+          const isNetworkError = /failed to fetch|network/i.test(String(e?.message ?? e));
           if (isNetworkError && attempt < retries) {
             const wait = Math.min(1000 * Math.pow(2, Math.min(attempt, 6)), 10000);
             console.warn(`[LLM] 网络错误，${wait}ms 后重试 (${attempt + 1}/${retries}): ${e.message}`);
@@ -124,7 +138,7 @@ export class SparkLLM {
   }
 
   // Anthropic 格式请求
-  async _request_anthropic(payload, retries, timeoutMs, signal) {
+  async _request_anthropic(payload, retries, timeoutMs, signal, useNativeTimeout = false) {
     const s = (typeof window !== 'undefined' && window.QINGBAN_SETTINGS) || {};
     if (retries === undefined) retries = s.retryCount ?? 30;
     if (timeoutMs === undefined) timeoutMs = (s.requestTimeout || 120) * 1000;
@@ -138,18 +152,14 @@ export class SparkLLM {
       for (let attempt = 0; attempt <= retries; attempt++) {
         signal?.throwIfAborted();
         try {
-          const resp = await fetch(`${this.baseURL}/v1/messages`, {
-            method: 'POST',
-            headers: {
-              'x-api-key': this.apiKey,
-              'anthropic-version': '2023-06-01',
-              'Content-Type': 'application/json',
-              ...this._getCustomHeaders()
-            },
-            body: JSON.stringify(payload),
-            signal: controller.signal
-          });
-          const text = await resp.text();
+          const headers = {
+            'x-api-key': this.apiKey,
+            'anthropic-version': '2023-06-01',
+            'Content-Type': 'application/json',
+            ...this._getCustomHeaders(),
+          };
+          const resp = await this._postJson(`${this.baseURL}/v1/messages`, headers, payload, controller.signal, useNativeTimeout && timeoutMs);
+          const text = resp.body;
           if (!resp.ok) {
             let msg = text;
             try { const j = JSON.parse(text); msg = j.error?.message || j.message || text; } catch (_) {}
@@ -159,7 +169,7 @@ export class SparkLLM {
               await new Promise(r => setTimeout(r, wait));
               continue;
             }
-            throw new Error(`模型请求失败 (${resp.status}): ${String(msg).slice(0, 200)}`);
+            throw Object.assign(new Error(`模型请求失败 (${resp.status}): ${String(msg).slice(0, 200)}`), { status: resp.status });
           }
           return JSON.parse(text);
         } catch (e) {
@@ -168,7 +178,7 @@ export class SparkLLM {
           if (e.name === 'AbortError') {
             throw new Error(`请求超时（${Math.round(timeoutMs / 1000)}s 无响应），已自动取消，请重试`);
           }
-          const isNetworkError = e.message.includes('Failed to fetch') || e.message.includes('NetworkError') || e.message.includes('network');
+          const isNetworkError = /failed to fetch|network/i.test(String(e?.message ?? e));
           if (isNetworkError && attempt < retries) {
             const wait = Math.min(1000 * Math.pow(2, Math.min(attempt, 6)), 10000);
             console.warn(`[LLM] 网络错误，${wait}ms 后重试 (${attempt + 1}/${retries}): ${e.message}`);
@@ -328,7 +338,7 @@ export class SparkLLM {
 
   // 将 Anthropic 响应转回 OpenAI 格式（供 LLMService 使用）
   _convertFromAnthropicResponse(data, modelName) {
-    const contentParts = data.content || [];
+    const contentParts = Array.isArray(data?.content) ? data.content : [];
     let textContent = '';
     const toolCalls = [];
 
@@ -347,12 +357,12 @@ export class SparkLLM {
       }
     }
 
-    const usage = data.usage || {};
+    const usage = data?.usage || {};
     return {
       role: 'assistant',
       content: textContent,
       tool_calls: toolCalls.length > 0 ? toolCalls : null,
-      stop_reason: data.stop_reason ?? null,
+      stop_reason: data?.stop_reason ?? null,
       model: modelName,
       usage: {
         prompt_tokens: usage.input_tokens || 0,
@@ -455,6 +465,10 @@ export class SparkLLM {
     const modelName = hasImages ? visionModel : chatModel;
     const temperature = settings.temperature ?? 0.7;
     const imgTimeoutMs = hasImages ? Math.max((settings.requestTimeout || 120) * 1000, 180000) : undefined;
+    const habitRefresh = context?.task === 'habit_refresh';
+    const timeoutMs = context?.requestTimeoutMs ?? imgTimeoutMs;
+    // 只向 DeepSeek 官方 API 发送其扩展字段。其他兼容端点继续用通用请求。
+    const deepSeekHabit = habitRefresh && /^https:\/\/api\.deepseek\.com(?=\/|$)/i.test(this.baseURL);
     const maxTokens = context?.maxOutputTokens || settings.maxOutputTokens || window.QINGBAN_CONFIG?.maxOutputTokens || 8192;
 
     console.log(`[LLM] 使用模型: ${modelName} (图片: ${hasImages ? '是' : '否'}) 格式: ${this.apiFormat} 温度: ${temperature}`);
@@ -477,12 +491,13 @@ export class SparkLLM {
         system: system || undefined,
         messages: anthropicMessages,
         temperature: temperature,
-        tools: anthropicTools
+        tools: anthropicTools,
+        ...(deepSeekHabit && { thinking: { type: 'disabled' } }),
       };
 
       try {
         emitSent();
-        data = await this._request_anthropic(payload, context?.retries, imgTimeoutMs, context?.signal);
+        data = await this._request_anthropic(payload, context?.retries, timeoutMs, context?.signal, habitRefresh);
       } catch (e) {
         throw e;
       }
@@ -496,12 +511,14 @@ export class SparkLLM {
         tools: tools || undefined,
         model: modelName,
         temperature: temperature,
-        max_tokens: maxTokens
+        max_tokens: maxTokens,
+        ...(deepSeekHabit && { thinking: { type: 'disabled' } }),
+        ...(deepSeekHabit && !context.plainFormat && { response_format: { type: 'json_object' } }),
       };
 
       try {
         emitSent();
-        data = await this._request_openai(payload, context?.retries, imgTimeoutMs, context?.signal);
+        data = await this._request_openai(payload, context?.retries, timeoutMs, context?.signal, habitRefresh);
       } catch (e) {
         if (!this.apkMode && e.message.includes('Failed to fetch')) {
           throw new Error('无法连接后端代理,请先运行 `node server.js`');
@@ -509,9 +526,9 @@ export class SparkLLM {
         throw e;
       }
 
-      const choice = data.choices?.[0];
+      const choice = data?.choices?.[0];
       const message = choice?.message || {};
-      const usage = data.usage || {};
+      const usage = data?.usage || {};
       return {
         role: 'assistant',
         content: message.content ?? '',
@@ -531,7 +548,7 @@ export class SparkLLM {
 
       try {
         emitSent();
-        data = await this._request_openai(payload, context?.retries, imgTimeoutMs, context?.signal);
+        data = await this._request_openai(payload, context?.retries, timeoutMs, context?.signal);
       } catch (e) {
         if (e.message.includes('Failed to fetch')) {
           throw new Error('无法连接后端代理,请先运行 `node server.js`(或 npm start)');
@@ -539,9 +556,9 @@ export class SparkLLM {
         throw e;
       }
 
-      const choice = data.choices?.[0];
+      const choice = data?.choices?.[0];
       const message = choice?.message || {};
-      const usage = data.usage || {};
+      const usage = data?.usage || {};
       return {
         role: 'assistant',
         content: message.content ?? '',

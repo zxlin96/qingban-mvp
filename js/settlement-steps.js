@@ -26,13 +26,13 @@ export function restoreSettlementSteps(savedSteps) {
   for (const saved of savedSteps) {
     const id = saved?.id || stepIdsByLabel.get(saved?.label);
     if (!Object.hasOwn(SETTLEMENT_STEP_LABELS, id) || steps.get(id)?.status === 'done') continue;
-    const status = ['done', 'error'].includes(saved.status) ? saved.status : 'pending';
+    const status = ['done', 'error', 'deferred'].includes(saved.status) ? saved.status : 'pending';
     steps.set(id, {
       id,
       label: SETTLEMENT_STEP_LABELS[id],
       status,
       ...(status === 'error' && saved.error ? { error: saved.error } : {}),
-      ...(status === 'done' && saved.note ? { note: saved.note } : {}),
+      ...((status === 'done' || status === 'deferred') && saved.note ? { note: saved.note } : {}),
     });
   }
   return SETTLEMENT_STEP_IDS.filter(id => steps.has(id)).map(id => steps.get(id));
