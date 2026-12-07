@@ -873,6 +873,24 @@ describe('动态物品的购买与使用', () => {
     pm.fm.files.set('.meta/pet-state.json', JSON.stringify(s));
     const r2 = await pm.packBag(food.key);
     assert.equal(r2.success, true);
+    const r3 = await pm.unpackBag(food.key);
+    assert.equal(r3.state.inventory[food.key], 1);
+    assert.equal(r3.state.travel.status, 'home');
+    assert.match(r3.message, /加班回血便当/);
+  });
+
+  test('旧行李中缺少物品资料时，取出仍保留原物品和数量', async () => {
+    const { pm } = newPM();
+    await seedPet(pm, { exp: 280, inventory: { 'gen-old': 1 } });
+    const state = JSON.parse(pm.fm.files.get('.meta/pet-state.json'));
+    state.travel = { ...state.travel, status: 'ready', bag: { 'gen-old': 1 } };
+    pm.fm.files.set('.meta/pet-state.json', JSON.stringify(state));
+    const result = await pm.unpackBag('gen-old');
+    assert.equal(result.success, true);
+    assert.equal(result.state.inventory['gen-old'], 2);
+    assert.equal(result.state.travel.status, 'home');
+    assert.deepEqual(result.state.travel.bag, {});
+    assert.match(result.message, /资料缺失的旧物品已放回背包/);
   });
 
   test('grantItem：落包 + 日志记录', async () => {

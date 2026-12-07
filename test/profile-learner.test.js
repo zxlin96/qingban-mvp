@@ -135,6 +135,42 @@ test('拒绝计划和未完成行为作证，期间修改摘要会中止提交',
   assert.equal(readHabitArchive(await fm.readFile(LEARNED_HABITS_PATH)).processedThrough, '2026-12-06');
 });
 
+test('模型断流后只补试一次，成功才前移增量日期', async () => {
+  const eof = new Error('unexpected end of stream on com.android.okhttp.Address@22a60cac');
+  const { fm, learner, calls } = learnerWith({
+    [LEARNED_HABITS_PATH]: legacy, 'chat/2026-12-06.md': evidence,
+  }, () => {
+    if (calls.length !== 4) throw eof;
+    return [];
+  });
+
+  const failed = await run(learner, '2026-12-06');
+  assert.equal(failed.summary, '模型连接中断，本批记录待下次刷新');
+  assert.equal(calls.length, 2);
+  assert.equal(await fm.readFile(LEARNED_HABITS_PATH), legacy);
+
+  const recovered = await run(learner, '2026-12-06');
+  assert.equal(recovered.success, true);
+  assert.equal(calls.length, 4);
+  assert.equal(calls[2].context.signal, calls[3].context.signal);
+  assert.equal(readHabitArchive(await fm.readFile(LEARNED_HABITS_PATH)).processedThrough, '2026-12-06');
+});
+
+test('鉴权失败直接返回，超时后收到断流也不会发起重试', async () => {
+  const files = { [LEARNED_HABITS_PATH]: legacy, 'chat/2026-12-06.md': evidence };
+  const denied = learnerWith(files, () => { throw new Error('模型请求失败 (401): 无效凭据'); });
+  assert.match((await run(denied.learner, '2026-12-06')).summary, /401/);
+  assert.equal(denied.calls.length, 1);
+
+  const slow = learnerWith(files, (_records, _candidates, { signal }) => new Promise((_, reject) => {
+    signal.addEventListener('abort', () => reject(new Error('unexpected end of stream')), { once: true });
+  }));
+  assert.match((await run(slow.learner, '2026-12-06', { timeoutMs: 40 })).summary, /超时/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(slow.calls.length, 1);
+  assert.equal(await slow.fm.readFile(LEARNED_HABITS_PATH), legacy);
+});
+
 test('超时取消请求，忽略迟到结果并允许下次处理', async () => {
   let resolveSlow;
   const { fm, learner, calls } = learnerWith({

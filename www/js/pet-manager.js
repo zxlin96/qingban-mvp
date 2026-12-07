@@ -516,15 +516,20 @@ export class PetManager {
     if (!state) return { success: false, reason: 'no_pet', message: '还没有宠物' };
     const travel = this._travelOf(state);
     if (travel.status === 'traveling') return { success: false, reason: 'traveling', message: `${state.name} 正在旅行中` };
-    if ((travel.bag[itemKey] || 0) <= 0) return { success: false, reason: 'no_item', message: '行李里没有这件东西' };
-    const item = PetManager.getItem(itemKey);
+    if (!Object.hasOwn(travel.bag, itemKey) || travel.bag[itemKey] <= 0) {
+      return { success: false, reason: 'no_item', message: '行李里没有这件东西' };
+    }
+    const item = await this.resolveItem(itemKey);
     travel.bag[itemKey]--;
     if (travel.bag[itemKey] <= 0) delete travel.bag[itemKey];
-    if (item) state.inventory[itemKey] = (state.inventory[itemKey] || 0) + 1;
+    const inventory = state.inventory || {};
+    const currentCount = Object.hasOwn(inventory, itemKey) ? inventory[itemKey] : 0;
+    state.inventory = { ...inventory, [itemKey]: currentCount + 1 };
     if (this._bagCount(travel) === 0) travel.status = 'home';
-    this._addLog(state, 'travel', `从行李里取出了${item ? `${item.icon} ${item.name}` : itemKey}`);
+    const name = item?.name || '资料缺失的旧物品';
+    this._addLog(state, 'travel', `从行李里取出了${item ? `${item.icon} ${name}` : name}`);
     await this._commit(state, this._getToday());
-    return { success: true, message: `取出了${item ? item.name : itemKey}`, bagCount: this._bagCount(travel), state };
+    return { success: true, message: `${name}已放回背包`, bagCount: this._bagCount(travel), state };
   }
 
   // 旅行状态摘要（UI / AI pet_status / pet_travel 共用）
