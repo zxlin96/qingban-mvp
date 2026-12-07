@@ -278,6 +278,47 @@ describe('流式正文里的追问', () => {
   const options = ['现在就去', '晚饭前去'];
   const tagged = `<ask_user">\n<question>${question}</question>\n<options>${JSON.stringify(options)}</options>\n</ask_user>`;
 
+  for (const allowCustom of [true, false]) {
+    test(`正文包含 allowCustom=${allowCustom} 时显示选项，并按开关控制自定义回答`, async () => {
+      const { svc } = newSvc();
+      const intro = '晚餐有几个方案。\n\n';
+      const prompt = '晚餐打算选哪个方案？（吃了什么告诉我，我帮你记上）';
+      const choices = ['方案 A：白粥+蒸蛋+白灼菜', '方案 B：清蒸鱼+水煮蛋+半碗饭', '方案 C：清汤面外卖', '我还没想好'];
+      const followup = '好的，吃完再告诉我实际吃了什么。';
+      const text = `${intro}<ask_user>\n<question>${prompt}\n</question>\n<options>${JSON.stringify(choices)}</options>\n`
+        + `<allowCustom>${allowCustom}</allowCustom>\n</ask_user>`;
+      const rendered = [];
+      const asked = [];
+      let calls = 0;
+      svc.llm = {
+        async chatStream(messages, _tools, _context, onChunk) {
+          if (++calls === 1) {
+            const split = text.indexOf('<allowCustom>') + 8;
+            onChunk(text.slice(0, split));
+            onChunk(text.slice(split));
+            return { content: text, stop_reason: 'stop' };
+          }
+          assert.equal(messages.at(-1).role, 'user');
+          assert.equal(messages.at(-1).content, choices[1]);
+          assert.match(messages.at(-2).content, /晚餐打算选哪个方案/);
+          assert.doesNotMatch(messages.at(-2).content, /<ask_user>|<allowCustom>/);
+          onChunk(followup);
+          return { content: followup };
+        },
+      };
+      const result = await svc.chatStream('晚餐怎么安排？', [], {
+        async onAskUser(...args) {
+          asked.push(args);
+          assert.deepEqual(rendered, [intro]);
+          return choices[1];
+        },
+      }, (_chunk, full) => rendered.push(full));
+      assert.deepEqual(asked, [[prompt, choices, allowCustom]]);
+      assert.equal(calls, 2);
+      assert.equal(result.content, intro + followup);
+    });
+  }
+
   test('接收分片的标签，显示追问并以对话消息回传选择', async () => {
     const { svc } = newSvc();
     const texts = [];
@@ -334,6 +375,15 @@ describe('流式正文里的追问', () => {
     });
     assert.equal(asked, 1);
     assert.equal(result.content, '先热身。\n好。');
+  });
+
+  test('发送后续消息时将旧追问标签转换为模型可接续的问题和选项', async () => {
+    const { svc } = newSvc();
+    const saved = tagged.replace('</ask_user>', '<allowCustom>true</allowCustom>\n</ask_user>');
+    const history = [{ role: 'assistant', content: `先热身。\n${saved}` }];
+    const { messages } = await svc._prepareChat('晚饭前去', history, {});
+    assert.equal(messages.at(-2).content, '先热身。\n现在练还是晚饭前练？\n1. 现在就去\n2. 晚饭前去');
+    assert.equal(history[0].content, `先热身。\n${saved}`);
   });
 
   test('保留代码示例和无效标签，最后一轮的有效追问显示为可直接回答的正文', async () => {

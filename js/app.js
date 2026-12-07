@@ -3,7 +3,7 @@
 
 // ===== 版本号 =====
 // 每次发布修改版本号，App 启动时显示在顶栏，点击可查看 CHANGELOG
-const APP_VERSION = '3.42.0';
+const APP_VERSION = '3.42.1';
 const APP_VERSION_DATE = '2026-12-07';
 // 暴露版本到全局：启动诊断横幅据此判断新包是否真的加载到了最新代码
 window.__qbVersion = APP_VERSION;
@@ -27,6 +27,12 @@ const DRAFT_KEY = '.meta/daily-draft.json';
 const THEME_UPGRADE_KEY = 'qingban-theme-upgrade-335';
 
 const CHANGELOG = [
+  {
+    ver: '3.42.1', date: '2026-12-07',
+    items: [
+      '修复带自定义回答开关的追问显示为原始标签，选项可点选，旧记录显示为可读的问题和选项'
+    ]
+  },
   {
     ver: '3.42.0', date: '2026-12-07',
     items: [
@@ -901,7 +907,7 @@ const USE_REAL_LLM = true;
 import { FileManager } from './file-manager.js';
 import { MockLLM } from './mock-llm.js';
 import { SparkLLM } from './spark-llm.js';
-import { LLMService } from './llm-service.js';
+import { LLMService, formatSavedTextQuestion } from './llm-service.js';
 import { ChatManager } from './chat-manager.js';
 import { dailyMessages, messageText, PREFERENCES_PATH, snapshotSignature } from './daily-memory.js';
 import { ProfileLearner } from './profile-learner.js';
@@ -4317,7 +4323,7 @@ ${habits}
           this.addMessage('user', msg.content);
         }
       } else if (msg.role === 'assistant') {
-        this.addMessage('assistant', msg.content, null, null, msg._nutritionProgress);
+        this.addMessage('assistant', formatSavedTextQuestion(msg.content), null, null, msg._nutritionProgress);
       } else if (msg.role === 'system') {
         this.addMessage('system', msg.content);
       }

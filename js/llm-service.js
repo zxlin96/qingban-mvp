@@ -22,7 +22,7 @@ const NEEDS_FULL_FILE = /^(?:diet\/|rules\/|BODY_METRICS\.md$|PROFILE\.md$)/;
 const TOOL_PAGE_BUDGET = 1200;
 const TOOL_HISTORY_BUDGET = 4000;
 const ASK_USER_OPEN = '<ask_user';
-const ASK_USER_TEXT = /(?:^|\r?\n) {0,3}<ask_user["']?[ \t]*>\s*<question>([^<>]+)<\/question>\s*<options>([\s\S]*?)<\/options>\s*<\/ask_user>\s*$/;
+const ASK_USER_TEXT = /(?:^|\r?\n) {0,3}<ask_user["']?[ \t]*>\s*<question>([^<>]+)<\/question>\s*<options>([\s\S]*?)<\/options>\s*(?:<allowCustom>\s*(true|false)\s*<\/allowCustom>\s*)?<\/ask_user>\s*$/;
 const fiberFoodFields = {
   name: { type: 'string', description: '日志记录的食物名称' },
   preparation: { type: 'string', enum: ['raw', 'cooked', 'prepared'], description: '生、熟、即食。未知时留空' },
@@ -37,6 +37,7 @@ function askUserBufferStart(text) {
 }
 
 function readTextQuestion(text) {
+  if (typeof text !== 'string' || !text.includes(ASK_USER_OPEN)) return null;
   const match = ASK_USER_TEXT.exec(text);
   if (!match) return null;
   const before = text.slice(0, match.index + match[0].indexOf(ASK_USER_OPEN));
@@ -48,7 +49,16 @@ function readTextQuestion(text) {
   if (!question || !Array.isArray(options) || options.some(option => typeof option !== 'string' || !option.trim())) {
     return null;
   }
-  return { before, question, options: options.map(option => option.trim()) };
+  return { before, question, options: options.map(option => option.trim()), allowCustom: match[3] !== 'false' };
+}
+
+function formatTextQuestion({ question, options }) {
+  return [question, ...options.map((option, index) => `${index + 1}. ${option}`)].join('\n');
+}
+
+export function formatSavedTextQuestion(text) {
+  const parsed = readTextQuestion(text);
+  return parsed ? parsed.before + formatTextQuestion(parsed) : text;
 }
 
 export class LLMService {
@@ -1243,7 +1253,11 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
       !requestContext.healthReview || HEALTH_REVIEW_TOOLS.has(name));
     const messages = this._stripHistoryImages([
       { role: 'system', content: system },
-      ...history,
+      ...history.map(message => {
+        if (message.role !== 'assistant') return message;
+        const content = formatSavedTextQuestion(message.content);
+        return content === message.content ? message : { ...message, content };
+      }),
       { role: 'user', content: userMessage },
     ]);
     const historySelection = requestContext.historySelection || {};
@@ -1520,10 +1534,10 @@ ${habitSection}${gameSections.length ? '\n\n---\n' + gameSections.join('\n\n---\
       // 如果没有工具调用，返回最终回复
       if (!response.tool_calls || response.tool_calls.length === 0) {
         if (textQuestion) {
-          const { before, question, options } = textQuestion;
-          const questionText = [question, ...options.map((option, index) => `${index + 1}. ${option}`)].join('\n');
+          const { before, question, options, allowCustom } = textQuestion;
+          const questionText = formatTextQuestion(textQuestion);
           if (round + 1 < this.maxToolRounds) {
-            const answer = await askUser(question, options, true);
+            const answer = await askUser(question, options, allowCustom);
             // 上游没有发出工具调用，按正常的对话角色回传问题和回答。
             messages.push({ role: 'assistant', content: before + questionText }, { role: 'user', content: answer });
             continue;
