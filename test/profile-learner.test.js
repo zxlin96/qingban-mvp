@@ -221,6 +221,87 @@ test('每个日期有自己的完整预算，慢但成功的前一天不会用�
   assert.ok(calls.every(call => call.context.requestTimeoutMs > 100));
 });
 
+test('习惯请求默认使用 65535 输出额度和更长的后台及手动等待时间', async () => {
+  const date = '2026-12-06';
+  const { learner, calls } = learnerWith({ ['chat/' + date + '.md']: evidence });
+  const settings = window.QINGBAN_SETTINGS;
+  try {
+    window.QINGBAN_SETTINGS = { ...settings, requestTimeout: 120 };
+    assert.equal((await run(learner, date)).success, true);
+    assert.equal((await learner.refreshHabits(21, date)).success, true);
+    window.QINGBAN_SETTINGS.requestTimeout = 300;
+    assert.equal((await learner.refreshHabits(21, date)).success, true);
+    window.QINGBAN_SETTINGS.requestTimeout = 900;
+    assert.equal((await learner.refreshHabits(21, date)).success, true);
+  } finally {
+    window.QINGBAN_SETTINGS = settings;
+  }
+  assert.deepEqual(calls.map(call => call.context.maxOutputTokens), [65535, 65535, 65535, 65535]);
+  for (const [index, expected] of [180000, 240000, 300000, 600000].entries()) {
+    const actual = calls[index].context.requestTimeoutMs;
+    assert.ok(actual <= expected && actual > expected - 1000, `expected ${expected}, received ${actual}`);
+  }
+});
+
+test('接口明确拒绝较大输出额度时降档，并复用本轮可用的额度', async () => {
+  const date = '2026-12-06';
+  const { learner, calls } = learnerWith({
+    'chat/2026-12-05.md': evidence, ['chat/' + date + '.md']: evidence,
+  }, (_records, _candidates, context) => {
+    if (context.maxOutputTokens > 32768) {
+      throw Object.assign(new Error('max_tokens must be less than or equal to 32768'), { status: 400 });
+    }
+    return [];
+  });
+  const result = await run(learner, date);
+  assert.equal(result.success, true);
+  assert.equal(result.daysAnalyzed, 2);
+  assert.deepEqual(calls.map(call => call.context.maxOutputTokens), [65535, 32768, 32768]);
+  assert.equal(calls[0].context.signal, calls[1].context.signal);
+});
+
+test('实时进度报告当前日期、降档补试和实际已保存天数', async () => {
+  const first = '2026-12-05';
+  const second = '2026-12-06';
+  const { learner } = learnerWith({
+    ['chat/' + first + '.md']: evidence, ['chat/' + second + '.md']: evidence,
+  }, (records, _candidates, context) => {
+    if (context.maxOutputTokens === 65535) {
+      throw Object.assign(new Error('max_tokens must be less than 65535'), { status: 400 });
+    }
+    return [{ section: '运动规律', topic, date: records[0].date, quote: evidence }];
+  });
+  const events = [];
+  const result = await run(learner, second, { onProgress: event => events.push(event) });
+  assert.equal(result.success, true);
+  assert.deepEqual(events.map(event => event.phase), [
+    'scan', 'read', 'waiting', 'waiting', 'verify', 'save', 'saved',
+    'read', 'waiting', 'verify', 'save', 'saved',
+  ]);
+  const waiting = events.filter(event => event.phase === 'waiting');
+  assert.deepEqual(waiting.map(event => [event.date, event.batchNumber, event.savedDays, event.remainingDays, event.maxOutputTokens]), [
+    [first, 1, 0, 2, 65535],
+    [first, 1, 0, 2, 32768],
+    [second, 2, 1, 1, 32768],
+  ]);
+  assert.equal(waiting[1].retryReason, 'outputLimit');
+  assert.ok(waiting.every(event => event.startedAt < event.deadline));
+  assert.equal(events.at(-1).savedDays, 2);
+  assert.equal(events.at(-1).remainingDays, 0);
+});
+
+test('普通参数错误不会触发输出额度降档', async () => {
+  const date = '2026-12-06';
+  const { learner, calls } = learnerWith({ ['chat/' + date + '.md']: evidence }, () => {
+    throw Object.assign(new Error('model name is invalid'), { status: 400 });
+  });
+  const result = await run(learner, date);
+  assert.equal(result.success, false);
+  assert.match(result.summary, /model name is invalid/);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].context.maxOutputTokens, 65535);
+});
+
 test('手动和后台同时进入时共用一个正在执行的入口', async () => {
   let finish;
   const { learner, calls } = learnerWith({ 'chat/2026-12-06.md': evidence }, () =>

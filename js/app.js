@@ -3,18 +3,46 @@
 
 // ===== 版本号 =====
 // 每次发布修改版本号，App 启动时显示在顶栏，点击可查看 CHANGELOG
-const APP_VERSION = '3.41.4';
+const APP_VERSION = '3.41.6';
 const APP_VERSION_DATE = '2026-12-07';
 // 暴露版本到全局：启动诊断横幅据此判断新包是否真的加载到了最新代码
 window.__qbVersion = APP_VERSION;
 
 // 跨天后台结算的断点续跑快照（含昨日历史快照 + 步骤状态，结算完成后删除）
 const ROLLOVER_PENDING_KEY = '.meta/rollover-pending.json';
+const HABIT_PROGRESS_STAGES = {
+  scan: '扫描待处理的对话记录',
+  read: '读取对话摘要',
+  waiting: '等待模型回复',
+  verify: '核验模型返回的原文依据',
+  save: '保存习惯观察',
+  saved: '已保存',
+  deferred: '本日待重试',
+};
+const HABIT_PROGRESS_RETRIES = {
+  format: '调整输出格式后补试',
+  connection: '连接或服务异常后补试',
+  outputLimit: '降低输出上限后补试',
+};
 // 晚间草稿预生成标记与候选摘要，正式日报在跨天后提交
 const DRAFT_KEY = '.meta/daily-draft.json';
 const THEME_UPGRADE_KEY = 'qingban-theme-upgrade-335';
 
 const CHANGELOG = [
+  {
+    ver: '3.41.6', date: '2026-12-07',
+    items: [
+      '昨日结算实时显示习惯刷新处理的日期、当前阶段、已保存和待处理的天数',
+      '等待模型时显示已等时间、剩余时间、输出上限和补试原因，手动复核也显示实时进度'
+    ]
+  },
+  {
+    ver: '3.41.5', date: '2026-12-07',
+    items: [
+      '习惯刷新默认请求 65,535 个输出 token，接口明确拒绝长度上限时改用较小额度',
+      '习惯刷新每天默认等待 180 秒，手动复核默认等待 240 秒，可使用设置中更长的请求超时'
+    ]
+  },
   {
     ver: '3.41.4', date: '2026-12-07',
     items: [
@@ -1487,6 +1515,12 @@ class App {
     this._renderRolloverDetail();
   }
 
+  _closeRolloverDetail() {
+    document.getElementById('rolloverOverlay').style.display = 'none';
+    this._rolloverDetailOpen = false;
+    this._refreshHabitProgressDisplay();
+  }
+
   _renderRolloverDetail() {
     const box = document.getElementById('rolloverDetailList');
     if (!box) return;
@@ -1498,16 +1532,60 @@ class App {
     const icon = status => status === 'done' ? '✅' : status === 'error' ? '⚠️' : '⏳';
     box.innerHTML = steps
       .map((s) => {
-        const sub = s.error
-          ? `<div class="rollover-detail-sub rollover-detail-error">${escapeHtml(s.error)}</div>`
-          : s.note
-            ? `<div class="rollover-detail-sub">${escapeHtml(s.note)}</div>`
-            : '';
+        const note = s.error || s.note || (s.status === 'running' ? '进行中' : '');
+        let sub = note ? `<div class="rollover-detail-sub${s.error ? ' rollover-detail-error' : ''}">${escapeHtml(note)}</div>` : '';
+        if (s.id === 'habitRefresh' && s.status === 'running') {
+          sub = '<div class="rollover-detail-sub rollover-habit-progress" data-rollover-habit-progress>准备刷新习惯总结</div>';
+        }
         const retry = s.id === 'habitRefresh' && ['error', 'deferred'].includes(s.status) && !this._rolloverBgActive
           ? '<button class="btn" data-rollover-retry-habits type="button">继续补齐</button>' : '';
         return `<div class="rollover-detail-row"><span class="rollover-detail-icon">${icon(s.status)}</span><div class="rollover-detail-body"><div>${escapeHtml(s.label)}</div>${sub}${retry}</div></div>`;
       })
       .join('');
+    this._refreshHabitProgressDisplay();
+  }
+
+  _habitProgressText(progress) {
+    const lines = [];
+    if (progress.date) lines.push(`${progress.date} · 本轮第 ${progress.batchNumber}/${progress.batchCount} 天`);
+    else if (progress.batchDays) lines.push(`本次复核 ${progress.batchDays} 天`);
+
+    const stage = HABIT_PROGRESS_STAGES[progress.phase];
+    if (progress.phase === 'waiting') {
+      const now = Date.now();
+      const elapsed = Math.max(0, Math.floor((now - progress.startedAt) / 1000));
+      const remaining = Math.max(0, Math.ceil((progress.deadline - now) / 1000));
+      lines.push(`${stage} · 已等 ${elapsed} 秒 · 剩余 ${remaining} 秒`);
+      const limit = `输出上限 ${progress.maxOutputTokens.toLocaleString('zh-CN')} token`;
+      lines.push([HABIT_PROGRESS_RETRIES[progress.retryReason], limit].filter(Boolean).join(' · '));
+    } else {
+      lines.push(stage);
+    }
+
+    if (progress.remainingDays !== undefined) {
+      const deferred = progress.deferredDays ? ` · 本轮待重试 ${progress.deferredDays} 天` : '';
+      const changes = progress.changes ? ` · 补充 ${progress.changes} 条证据` : '';
+      lines.push(`本轮已保存 ${progress.savedDays} 天 · 待处理 ${progress.remainingDays} 天${deferred}${changes}`);
+    }
+    return lines.join('\n');
+  }
+
+  _refreshHabitProgressDisplay() {
+    const rollover = this._rolloverDetailOpen ? this._rolloverHabitProgress : null;
+    const manual = this._manualHabitProgress;
+    if (rollover) {
+      const el = document.querySelector('[data-rollover-habit-progress]');
+      if (el) el.textContent = this._habitProgressText(rollover);
+    }
+    if (manual) this.updateProgress(this._habitProgressText(manual));
+
+    const waiting = rollover?.phase === 'waiting' || manual?.phase === 'waiting';
+    if (waiting && !this._habitProgressTimer) {
+      this._habitProgressTimer = setInterval(() => this._refreshHabitProgressDisplay(), 1000);
+    } else if (!waiting && this._habitProgressTimer) {
+      clearInterval(this._habitProgressTimer);
+      this._habitProgressTimer = null;
+    }
   }
 
   // ===== 层1 · 晚间草稿预生成（22:00+ 静默生成当日摘要，跨天时秒过摘要步骤）=====
@@ -1740,11 +1818,22 @@ class App {
     // 先落盘打卡和宠物等状态，再补习惯证据。周度总结可使用刚更新的档案。
     if (setlOn('habitRefresh') && this._beginRolloverStep('habitRefresh')) {
       try {
-        const result = await this.profileLearner?.refreshHabits(21, yesterdayDate, { incremental: true, forceRetry: retryHabits });
+        const result = await this.profileLearner?.refreshHabits(21, yesterdayDate, {
+          incremental: true,
+          forceRetry: retryHabits,
+          onProgress: progress => {
+            this._rolloverHabitProgress = progress;
+            this._updateRolloverStripText(['习惯总结', progress.date, HABIT_PROGRESS_STAGES[progress.phase]].filter(Boolean).join(' · '));
+            this._refreshHabitProgressDisplay();
+          },
+        });
         if (result && !result.success && !result.busy) this._updateRolloverStep('habitRefresh', 'error', result.summary);
         else this._updateRolloverStep('habitRefresh', result?.deferred ? 'deferred' : 'done', null, result?.summary);
       } catch (error) {
         this._updateRolloverStep('habitRefresh', 'error', error.message);
+      } finally {
+        this._rolloverHabitProgress = null;
+        this._refreshHabitProgressDisplay();
       }
     }
 
@@ -2812,15 +2901,9 @@ ${habits}
         this._resumeRolloverPending(this._rolloverPending, { retryHabits: true });
       }
     });
-    document.getElementById('closeRollover').addEventListener('click', () => {
-      document.getElementById('rolloverOverlay').style.display = 'none';
-      this._rolloverDetailOpen = false;
-    });
+    document.getElementById('closeRollover').addEventListener('click', () => this._closeRolloverDetail());
     document.getElementById('rolloverOverlay').addEventListener('click', (e) => {
-      if (e.target.id === 'rolloverOverlay') {
-        document.getElementById('rolloverOverlay').style.display = 'none';
-        this._rolloverDetailOpen = false;
-      }
+      if (e.target.id === 'rolloverOverlay') this._closeRolloverDetail();
     });
 
     this._bindHealthPage();
@@ -4251,7 +4334,12 @@ ${habits}
     this.showProgress('正在刷新习惯总结', '读取近 21 天对话记录...');
 
     try {
-      const result = await this.profileLearner.refreshHabits(21, this.chatManager.currentDate);
+      const result = await this.profileLearner.refreshHabits(21, this.chatManager.currentDate, {
+        onProgress: progress => {
+          this._manualHabitProgress = progress;
+          this._refreshHabitProgressDisplay();
+        },
+      });
 
       if (result.busy) {
         this.showToast('习惯刷新进行中', result.summary, 'info');
@@ -4266,10 +4354,12 @@ ${habits}
     } catch (err) {
       this.addMessage('assistant', `刷新习惯总结出错：${err.message}`);
       this.showToast('刷新出错', err.message, 'error');
+    } finally {
+      this._manualHabitProgress = null;
+      this._refreshHabitProgressDisplay();
+      this.hideProgress();
+      this.setProcessing(false);
     }
-
-    this.hideProgress();
-    this.setProcessing(false);
   }
 
   // ===== 自动上下文压缩 =====

@@ -1569,6 +1569,7 @@ html, body {
   color: var(--muted);
   line-height: 1.6;
   min-height: 20px;
+  white-space: pre-line;
 }
 
 /* ===== Toast 通知 ===== */
@@ -3369,6 +3370,11 @@ html, body {
 }
 .rollover-detail-sub.rollover-detail-error {
   color: var(--warn);
+}
+.rollover-habit-progress {
+  white-space: pre-line;
+  word-break: normal;
+  overflow-wrap: anywhere;
 }
 .rollover-detail-empty {
   padding: 12px;

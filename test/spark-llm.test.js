@@ -64,10 +64,10 @@ test('习惯刷新在两种协议都把取消信号传到请求，并限制输�
         init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
       });
       const result = new SparkLLM().chat(TEXT_MESSAGES, null, {
-        task: 'habit_refresh', signal: controller.signal, retries: 0, maxOutputTokens: 4096,
+        task: 'habit_refresh', signal: controller.signal, retries: 0, maxOutputTokens: 65535,
       });
       const init = await request;
-      assert.equal(JSON.parse(init.body).max_tokens, 4096);
+      assert.equal(JSON.parse(init.body).max_tokens, 65535);
       controller.abort(new Error('结算超时'));
       await assert.rejects(result, /结算超时/);
       assert.equal(init.signal.aborted, true);
