@@ -3,7 +3,7 @@
 
 // ===== 版本号 =====
 // 每次发布修改版本号，App 启动时显示在顶栏，点击可查看 CHANGELOG
-const APP_VERSION = '3.41.9';
+const APP_VERSION = '3.41.10';
 const APP_VERSION_DATE = '2026-12-07';
 // 暴露版本到全局：启动诊断横幅据此判断新包是否真的加载到了最新代码
 window.__qbVersion = APP_VERSION;
@@ -29,6 +29,12 @@ const DRAFT_KEY = '.meta/daily-draft.json';
 const THEME_UPGRADE_KEY = 'qingban-theme-upgrade-335';
 
 const CHANGELOG = [
+  {
+    ver: '3.41.10', date: '2026-12-07',
+    items: [
+      '修复习惯记忆显示内部数据，按类别展示习惯与状态，并可展开较长条目和对话依据'
+    ]
+  },
   {
     ver: '3.41.9', date: '2026-12-07',
     items: [
@@ -894,7 +900,8 @@ import { LLMService } from './llm-service.js';
 import { ChatManager } from './chat-manager.js';
 import { dailyMessages, messageText, PREFERENCES_PATH, snapshotSignature } from './daily-memory.js';
 import { ProfileLearner } from './profile-learner.js';
-import { activeHabitContext, LEARNED_HABITS_PATH, readHabitArchive, renderHabitArchive } from './learned-habits.js';
+import { activeHabitContext, LEARNED_HABITS_PATH } from './learned-habits.js';
+import { renderLearnedHabits } from './learned-habits-view.js';
 import { DietRecorder } from './diet-recorder.js';
 import { AutoDream } from './auto-dream.js';
 import { NotificationManager } from './notification-manager.js';
@@ -4294,14 +4301,12 @@ ${habits}
   }
 
   async openFileViewer(path) {
-    const source = await this.fm.readFile(path);
-    const content = path === LEARNED_HABITS_PATH && source
-      ? renderHabitArchive(readHabitArchive(source), this.chatManager.currentDate) : source;
+    const content = await this.fm.readFile(path);
     document.getElementById('viewerTitle').textContent = path;
     const viewer = document.getElementById('viewerContent');
-    viewer.innerHTML = path.endsWith('.md')
-      ? mdToHtml(content || '')
-      : `<pre class="md-code">${escapeHtml(content || '(文件为空)')}</pre>`;
+    if (path === LEARNED_HABITS_PATH) viewer.innerHTML = renderLearnedHabits(content, this.chatManager.currentDate);
+    else if (path.endsWith('.md')) viewer.innerHTML = mdToHtml(content || '');
+    else viewer.innerHTML = `<pre class="md-code">${escapeHtml(content || '(文件为空)')}</pre>`;
     document.getElementById('fileViewer').classList.add('show');
   }
 
@@ -4316,7 +4321,7 @@ ${habits}
     // 按类别分组，定义展示顺序和标签
     const groups = [
       { label: '我的档案', paths: ['PROFILE.md', 'BODY_METRICS.md'] },
-      { label: 'AI 学到的习惯', paths: ['rules/learned-habits.md'] },
+      { label: 'AI 学到的习惯', paths: [LEARNED_HABITS_PATH] },
       { label: '过敏与忌口', paths: ['rules/allergies.md'] },
       { label: '饮食偏好', paths: ['rules/preferences.md'] },
       { label: '食物种类', paths: ['rules/food-types.md'] },
@@ -4374,9 +4379,7 @@ ${habits}
 
     for (let i = 0; i < existing.length; i++) {
       const path = existing[i];
-      const source = await this.fm.readFile(path);
-      const content = path === LEARNED_HABITS_PATH && source
-        ? renderHabitArchive(readHabitArchive(source), this.chatManager.currentDate) : source;
+      const content = await this.fm.readFile(path);
 
       if (isDateGroup) {
         // 日期类：用卡片式时间线展示
@@ -4416,7 +4419,9 @@ ${habits}
         }
         const div = document.createElement('div');
         div.className = 'memory-md-content';
-        div.innerHTML = this.formatMarkdown(content || '(空文件)');
+        div.innerHTML = path === LEARNED_HABITS_PATH
+          ? renderLearnedHabits(content, this.chatManager.currentDate)
+          : this.formatMarkdown(content || '(空文件)');
         container.appendChild(div);
       }
     }

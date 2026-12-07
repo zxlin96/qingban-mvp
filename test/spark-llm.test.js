@@ -221,7 +221,8 @@ test('推理参数被接口拒绝后用默认档补试，同一连接记住结�
   }
 });
 
-test('Android 习惯刷新把超时交给原生请求并回传 HTTP 状态', async () => {
+test('Android 习惯刷新把超时交给原生请求并回传 HTTP 状态', async (t) => {
+  t.mock.method(Date, 'now', () => 0);
   const previous = window.Capacitor;
   const calls = [];
   let response = { status: 200, data: { choices: [{ message: { content: '{"observations":[]}' } }] } };
