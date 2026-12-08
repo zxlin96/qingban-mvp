@@ -3,7 +3,7 @@
 
 // ===== 版本号 =====
 // 每次发布修改版本号，App 启动时显示在顶栏，点击可查看 CHANGELOG
-const APP_VERSION = '3.42.4';
+const APP_VERSION = '3.43.0';
 const APP_VERSION_DATE = '2026-12-08';
 // 暴露版本到全局：启动诊断横幅据此判断新包是否真的加载到了最新代码
 window.__qbVersion = APP_VERSION;
@@ -29,6 +29,10 @@ const DAILY_ADVICE_SEEN_KEY = 'qingban-seen-daily-advice';
 const SETTLEMENT_SEEN_KEY = 'qingban-seen-yesterday-settlement';
 
 const CHANGELOG = [
+  {
+    ver: '3.43.0', date: '2026-12-08',
+    items: ['更新聊天首页、欢迎卡和输入区的视觉样式，优化今日建议与昨日结算的可读性', '更多功能按日常、设置和数据与调试分组，记忆面板改用标签和习惯卡片']
+  },
   {
     ver: '3.42.4', date: '2026-12-08',
     items: ['今日建议和昨日结算可标记为已看过，并从「更多功能」重新查看']
@@ -2791,6 +2795,10 @@ ${currentExercise}
     if (content.dataset.text !== advice.text) {
       content.dataset.text = advice.text;
       content.innerHTML = this.formatMarkdown(advice.text);
+      for (const block of content.querySelectorAll(':scope > p, :scope > br')) {
+        const blankParagraph = !block.textContent.trim() && [...block.children].every(child => child.tagName === 'BR');
+        if (block.tagName === 'BR' || blankParagraph) block.remove();
+      }
     }
     const detail = advice.updating ? '正在生成 AI 建议'
       : advice.source === 'ai' ? 'AI 建议已更新' : '基础建议 · ' + (settlementReasonText(advice.reason) || '待更新');
