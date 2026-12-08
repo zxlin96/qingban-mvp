@@ -172,17 +172,20 @@ describe('Web 轨道：每日定点提醒配置与补发', () => {
     nm.onFire = (n) => fired.push(n);
 
     // 注入一个"今天 0 点"就已到期的提醒（hour/minute = 0:00，任何时刻都算到点）
-    await nm.syncDailyReminders([
-      { key: 'morning', enabled: true, hour: 0, minute: 0, title: '早安', body: '早上好' },
-    ]);
+    const reminder = { key: 'morning', enabled: true, hour: 0, minute: 0, title: '早安', body: '早上好' };
+    await nm.syncDailyReminders([reminder]);
     await nm._checkDailyDue();
     assert.equal(fired.length, 1, '到点提醒应触发');
     assert.equal(fired[0].title, '早安');
+    assert.equal(fired[0].reminderKey, 'morning');
     const stored = JSON.parse(fm.files.get('.meta/daily-reminders.json'));
     assert.ok(stored[0].lastFiredDate, '触发后写入当日防重标记');
 
     await nm._checkDailyDue();
     assert.equal(fired.length, 1, '同日不应重复触发');
+    await nm.syncDailyReminders([{ ...reminder, body: '查看今日建议' }]);
+    await nm._checkDailyDue();
+    assert.equal(fired.length, 1, '刷新提醒文案后仍应保留当日触发记录');
   });
 
   test('_checkDailyDue：未到点不触发', async () => {

@@ -260,11 +260,11 @@ try {
 
   <!-- Center Panel: Chat -->
   <main class="chat-panel">
-    <!-- 跨天后台结算状态条（聊天区顶部，点击查看步骤明细；结算完成自动淡出） -->
-    <div class="rollover-strip" id="rolloverStrip" style="display:none;" role="status" title="点击查看结算明细">
-      <span class="rollover-strip-dot"></span>
-      <span id="rolloverStripText">昨日结算中…</span>
-    </div>
+    <button class="rollover-strip" id="rolloverStrip" type="button" hidden>
+      <span class="rollover-strip-dot" aria-hidden="true"></span>
+      <span id="rolloverStripText" role="status"></span>
+      <span class="rollover-strip-link">查看</span>
+    </button>
     <div class="token-bar" id="tokenBar" style="display:none;">
       <div class="token-bar-summary" id="tokenBarSummary" onclick="document.getElementById('tokenBar').classList.toggle('expanded')">
         <span class="token-bar-label">Token</span>
@@ -274,6 +274,13 @@ try {
       <div class="token-bar-detail" id="tokenBarDetail"></div>
     </div>
     <div class="notif-banner-container" id="notifBannerContainer" aria-live="polite" aria-label="提醒"></div>
+    <details class="daily-advice" id="dailyAdvice" hidden>
+      <summary><strong>今日建议</strong><span id="dailyAdviceStatus" role="status"></span></summary>
+      <div class="daily-advice-body">
+        <div id="dailyAdviceContent"></div>
+        <button class="btn" id="retryDailyAdvice" type="button" hidden>更新 AI 建议</button>
+      </div>
+    </details>
     <div class="chat-messages" id="chatMessages">
     </div>
     <div class="chat-input-wrapper">
@@ -596,7 +603,7 @@ try {
       <div class="settings-group">
         <div class="settings-group-title">☀️ 晨间问候</div>
         <div class="settings-row">
-          <label>每日早安（昨日体重 / 打卡回顾）</label>
+          <label>每日早安（今日建议 / 昨日结算）</label>
           <div class="settings-slider-row">
             <input type="checkbox" id="remMorningEnabled" class="settings-check">
             <input type="time" id="remMorningTime" class="settings-input" style="width:120px;" value="08:00">

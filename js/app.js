@@ -3,8 +3,8 @@
 
 // ===== 版本号 =====
 // 每次发布修改版本号，App 启动时显示在顶栏，点击可查看 CHANGELOG
-const APP_VERSION = '3.42.2';
-const APP_VERSION_DATE = '2026-12-07';
+const APP_VERSION = '3.42.3';
+const APP_VERSION_DATE = '2026-12-08';
 // 暴露版本到全局：启动诊断横幅据此判断新包是否真的加载到了最新代码
 window.__qbVersion = APP_VERSION;
 
@@ -27,6 +27,13 @@ const DRAFT_KEY = '.meta/daily-draft.json';
 const THEME_UPGRADE_KEY = 'qingban-theme-upgrade-335';
 
 const CHANGELOG = [
+  {
+    ver: '3.42.3', date: '2026-12-08',
+    items: [
+      '打开聊天即可看到今日建议，离线先显示基础建议，联网后可更新为 AI 建议',
+      '聊天页保留昨日结算状态与完成时间，晨间提醒可直达今日建议'
+    ]
+  },
   {
     ver: '3.42.2', date: '2026-12-07',
     items: ['宠物移到聊天快捷栏中间，打卡移到「更多功能」菜单']
@@ -934,6 +941,7 @@ import { IndexManager, moveDate } from './index-manager.js';
 import { OnDemandLoader } from './on-demand-loader.js';
 import { BackupManager } from './backup-manager.js';
 import { SettlementStore, settlementFailure, settlementReasonText, withSettlementLock } from './settlement-store.js';
+import { BASIC_ADVICE, DailyAdvice } from './daily-advice.js';
 import { SETTLEMENT_STEP_IDS, SETTLEMENT_STEP_LABELS, restoreSettlementSteps } from './settlement-steps.js';
 import { StatsManager } from './stats-manager.js';
 import { ExerciseManager } from './exercise-manager.js';
@@ -959,6 +967,7 @@ export class App {
     this.habitManager = new HabitManager(this.fm);
     this.backupManager = new BackupManager(this.fm, APP_VERSION);
     this.settlementStore = new SettlementStore(this.fm);
+    this.dailyAdvice = new DailyAdvice(this.fm);
     this._settlementLlm = USE_REAL_LLM ? new SparkLLM() : new MockLLM();
     this._settlementLearner = new ProfileLearner(this.fm, this._settlementLlm);
     this.statsManager = new StatsManager(this.fm);
@@ -1136,17 +1145,18 @@ export class App {
       }
     }
     this._applyLiveHistory(saved || { date: this.chatManager.getEffectiveToday(), history: [] });
+    this._renderSettlementStatus();
     if (this._rolloverPending && !this._rolloverPending.completedAt) void this._runRolloverQueueInBackground();
 
     // 首次使用 → 弹出引导收集基本信息
     window.__qbStage = 'fm.isFirstTime';
     const firstTime = await this._withTimeout(this.fm.isFirstTime(), 5000, 'fm.isFirstTime');
+    this._dailyAdviceReady = !firstTime;
     if (firstTime) {
       this.showOnboarding();
-    } else if (!saved || !saved.history || saved.history.length === 0) {
-      if (this._rolloverPending?.completedAt && this._rolloverPending.date === moveDate(this.chatManager.currentDate, -1)) {
-        void this._withTimeout(this.showNewDayWelcomeFull(), 15000, 'showNewDayWelcomeFull');
-      } else if (!this._rolloverBgActive) this.showWelcome();
+    } else {
+      if (!this.chatManager.history.length) this.showWelcome();
+      void this._refreshDailyAdvice();
     }
     if (!firstTime && window.history.state?.qingbanHealth) this._showHealthPage(window.history.state.qingbanHealth);
 
@@ -1245,6 +1255,8 @@ export class App {
   }
 
   _adoptSettlementLedger(ledger) {
+    this._rolloverYesterday = ledger.days[moveDate(this.chatManager.getEffectiveToday(), -1)] || null;
+    this._renderSettlementStatus();
     if (this._rolloverBgActive) return;
     const days = Object.values(ledger.days).sort((a, b) => b.date.localeCompare(a.date));
     this._rolloverPending = days.find(day => !day.completedAt) || days[0] || null;
@@ -1265,6 +1277,7 @@ export class App {
       if (prepared.live.date !== this.chatManager.currentDate) this._applyLiveHistory(prepared.live);
       this._adoptSettlementLedger(prepared.ledger);
       if (this._rolloverPending && !this._rolloverPending.completedAt) void this._runRolloverQueueInBackground({ force: retry });
+      if (this._dailyAdviceReady) void this._refreshDailyAdvice();
     } catch (error) {
       console.warn('[结算] 日期检查失败', error.name);
     } finally {
@@ -1369,20 +1382,16 @@ export class App {
             elapsed: Date.now() - this._settlementRun.id });
           if (!background) {
             this.llmService._fixedFiles.forEach(path => this.llmService._invalidatePrefixCache(path));
-            if (day.completedAt && day.date === moveDate(today, -1) && !this.chatManager.history.length && !retryHabits) {
-              void this._withTimeout(this.showNewDayWelcomeFull(), 15000, 'showNewDayWelcomeFull');
-            }
           }
         }
         if (!background && lastDay) {
           this._rolloverPending = [...days].reverse().find(day => !day.completedAt) || lastDay;
-          this._finishRolloverStrip();
         }
         return result;
       }, { requireShared: source === 'android' }) || 'waiting';
     } catch (error) {
       console.warn('[结算] 执行失败', error.name);
-      this._finishRolloverStrip('结算未完成');
+      this._renderSettlementStatus();
       return 'failed';
     } finally {
       clearTimeout(this._settlementStepTimer);
@@ -1393,12 +1402,17 @@ export class App {
       this._settlementLlm.settlementSignal = null;
       this._settlementRun = null;
       this._rolloverBgActive = false;
+      this._renderSettlementStatus();
       if (this._rolloverDetailOpen) this._renderRolloverDetail();
     }
   }
 
   async _persistRolloverQueue() {
-    if (this._rolloverPending) await this.settlementStore.saveDay(this._rolloverPending);
+    const day = this._rolloverPending;
+    if (!day) return;
+    await this.settlementStore.saveDay(day);
+    if (day.date === moveDate(this.chatManager.getEffectiveToday(), -1)) this._rolloverYesterday = day;
+    this._renderSettlementStatus();
   }
 
   async _logSettlement(event) {
@@ -1412,15 +1426,10 @@ export class App {
   }
 
   _showRolloverStrip() {
-    const strip = document.getElementById('rolloverStrip');
-    if (strip) {
-      strip.style.display = 'flex';
-      strip.classList.remove('done', 'error');
-    }
     const queue = this._rolloverPending.queue;
     queue.steps = restoreSettlementSteps(queue.steps);
     this._rolloverAttemptedSteps = new Set();
-    this._updateRolloverStripText('正在整理昨日数据…');
+    this._renderSettlementStatus();
     if (this._rolloverDetailOpen) this._renderRolloverDetail();
   }
 
@@ -1468,7 +1477,6 @@ export class App {
     };
     await this._persistRolloverQueue();
     await this._logSettlement({ step: id, phase: 'step-start', attempt: running.attempt });
-    this._updateRolloverStripText(label);
     if (this._rolloverDetailOpen) this._renderRolloverDetail();
     return true;
   }
@@ -1514,38 +1522,44 @@ export class App {
       http: event.status, requestId: event.requestId, attempt: this._settlementRequestCount });
   }
 
-  _updateRolloverStripText(text) {
-    const el = document.getElementById('rolloverStripText');
-    if (!el) return;
-    const q = this._rolloverPending && this._rolloverPending.queue;
-    const done = q ? q.steps.filter((s) => s.status === 'done').length : 0;
-    el.textContent = `🌙 昨日结算中 · ${text.replace(/^正在/, '').replace(/\.\.\.$/, '')}（${done} 步完成）`;
-  }
-
-  // 结算结束：全部成功 → 淡出；有失败 → 保留状态条供点击查看明细
-  _finishRolloverStrip(explicitError) {
-    if (this._rolloverDetailOpen) this._renderRolloverDetail();
+  _renderSettlementStatus() {
     const strip = document.getElementById('rolloverStrip');
     if (!strip) return;
-    const steps = (this._rolloverPending && this._rolloverPending.queue.steps) || [];
-    const errorDetail = explicitError || steps.filter((s) => s.status === 'error').map((s) => s.label).join('、');
-    const deferred = steps.some(s => s.status !== 'done');
-    const el = document.getElementById('rolloverStripText');
-    if (errorDetail) {
-      strip.classList.add('error');
-      if (el) el.textContent = '⚠️ 昨日结算部分失败，点击查看';
-      return;
+    const yesterday = moveDate(this.chatManager.getEffectiveToday(), -1);
+    const day = this._rolloverYesterday?.date === yesterday ? this._rolloverYesterday : null;
+    const steps = day?.queue?.steps || [];
+    const done = steps.filter(step => step.status === 'done').length;
+    const running = this._settlementRun && this._rolloverPending?.date === yesterday && !day?.completedAt;
+    let message;
+    if (day?.completedAt) {
+      const time = new Date(day.completedAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+      const source = { android: '后台', foreground: '打开后', manual: '手动' }[day.source];
+      message = steps.length ? ['昨日结算完成', source, time].filter(Boolean).join(' · ') : '昨日结算无须执行步骤';
+    } else if (running) {
+      const habit = this._rolloverHabitProgress;
+      message = ['昨日结算中', this._activeSettlementStep?.label, habit?.date].filter(Boolean).join(' · ');
+    } else if (day) {
+      const needsRetry = day.retryReason || steps.some(step => ['error', 'deferred'].includes(step.status));
+      if (needsRetry) message = `昨日结算待续跑 · ${done} 步已完成`;
+      else if (day.startedAt || steps.length) message = `昨日结算已开始 · ${done} 步已完成`;
+      else message = '昨日结算待开始';
+    } else {
+      message = '昨日暂无结算记录';
     }
-    if (deferred) {
-      if (el) el.textContent = '🌙 昨日结算有步骤待补齐，点击查看';
-      return;
-    }
-    strip.classList.add('done');
-    if (el) el.textContent = '✓ 昨日结算完成';
-    setTimeout(() => { strip.style.display = 'none'; }, 2500);
+    strip.hidden = false;
+    strip.classList.toggle('done', !!day?.completedAt);
+    strip.classList.toggle('error', !day?.completedAt && !running && !!day?.startedAt);
+    strip.classList.toggle('running', !!running);
+    const label = document.getElementById('rolloverStripText');
+    if (label.textContent !== message) label.textContent = message;
   }
 
-  _openRolloverDetail() {
+  _settlementDetailDay() {
+    return this._showYesterdaySettlement ? this._rolloverYesterday : this._rolloverPending;
+  }
+
+  _openRolloverDetail({ yesterday = false } = {}) {
+    this._showYesterdaySettlement = yesterday;
     this._rolloverDetailOpen = true;
     document.getElementById('rolloverOverlay').style.display = 'flex';
     this._renderRolloverDetail();
@@ -1572,12 +1586,13 @@ export class App {
   _renderRolloverDetail() {
     const box = document.getElementById('rolloverDetailList');
     if (!box) return;
-    const pending = this._rolloverPending;
+    const pending = this._settlementDetailDay();
     document.getElementById('rolloverTitle').textContent = pending?.date ? `${pending.date} 结算` : '昨日结算';
     document.getElementById('retrySettlement').hidden = this._rolloverBgActive || !pending || !!pending.completedAt;
-    const steps = (this._rolloverPending && this._rolloverPending.queue.steps) || [];
+    const steps = pending?.queue.steps || [];
     if (steps.length === 0) {
-      box.textContent = this._rolloverBgActive ? '正在准备结算步骤…' : '暂时没有结算步骤记录';
+      box.textContent = pending && this._rolloverBgActive && pending.date === this._rolloverPending?.date
+        ? '正在准备结算步骤…' : '暂时没有结算步骤记录';
       return;
     }
     const icon = status => status === 'done' ? '✅' : status === 'error' ? '⚠️' : '⏳';
@@ -2020,7 +2035,7 @@ export class App {
               void this._logSettlement({ step: 'habitRefresh', phase: `habit-${progress.phase}`, recordDate: progress.date });
             }
             this._rolloverHabitProgress = progress;
-            this._updateRolloverStripText(['习惯总结', progress.date, HABIT_PROGRESS_STAGES[progress.phase]].filter(Boolean).join(' · '));
+            this._renderSettlementStatus();
             this._refreshHabitProgressDisplay();
           },
         });
@@ -2131,7 +2146,8 @@ export class App {
     };
     if (s.morningEnabled !== false) {
       const data = await getMorningData();
-      items.push({ key: 'morning', enabled: true, hour: morning.hour, minute: morning.minute, type: 'custom', title: '早安 ☀️', body: NotificationManager.buildMorningBrief(data) });
+      items.push({ key: 'morning', enabled: true, hour: morning.hour, minute: morning.minute,
+        type: 'custom', title: '早安 · 今日建议', body: NotificationManager.buildMorningBrief(data) });
     }
     if (s.habitEnabled !== false) {
       const data = await getMorningData();
@@ -2342,6 +2358,7 @@ export class App {
 
   async _updateSettlementDiagnostics() {
     const output = document.getElementById('settlementDiagnosticText');
+    const day = this._settlementDetailDay();
     try {
       const native = await window.Capacitor?.Plugins?.NightlySettlement?.getStatus();
       const events = (await this.settlementStore.diagnostics()).concat(native?.events || []);
@@ -2361,9 +2378,9 @@ export class App {
         native?.next ? '下次计划 ' + format(native.next) : '',
         lastDue && !native.events.some(event => event.phase === 'worker-start' && event.due === lastDue)
           ? format(lastDue) + ' 的系统计划还没有启动记录' : '',
-        this._rolloverPending?.date ? [
-          '当前结算日期 ' + this._rolloverPending.date,
-          ...this._rolloverPending.queue.steps.filter(step => step.status !== 'done').map(step => '待补 ' + step.label),
+        day?.date ? [
+          '查看结算日期 ' + day.date,
+          ...day.queue.steps.filter(step => step.status !== 'done').map(step => '待补 ' + step.label),
         ].join('\n') : '',
         ...events.filter(event => event.at >= cutoff).sort((a, b) => a.at - b.at).map(event => [
           format(event.at), event.date, { android: 'Android 后台', foreground: '打开补跑', manual: '手动补跑' }[event.source],
@@ -2728,112 +2745,84 @@ ${currentExercise}
     }
   }
 
-  // 完整问候（含昨日总结和今日建议）— 后台结算完成后调用（此时昨日摘要文件已生成）
-  async showNewDayWelcomeFull() {
-    const today = this.chatManager.currentDate;
-    const yesterdayDate = moveDate(today, -1);
-    const canShow = () => this.chatManager.currentDate === today && !this.isProcessing && !this.chatManager.history.length;
-    const fallback = `你好！今天是 **${today}**，新的一天开始了 🌿\n\n有什么我可以帮你的？可以拍照记录饮食，或者聊聊今天的计划。`;
-
-    try {
-      // 读取昨天的数据 — 按需加载或直读
-      let yesterdayChat, yesterdayDiet;
-      if (window.QINGBAN_SETTINGS?.onDemandLoad !== false && this.onDemandLoader) {
-        const result = await this.onDemandLoader.loadForSummary({
-          taskType: 'new_day_welcome',
-          currentDate: today,
-          exactDate: yesterdayDate
-        });
-        yesterdayChat = result.files.find(f => f.path === `chat/${yesterdayDate}.md`)?.content || '';
-        yesterdayDiet = result.files.find(f => f.path === `diet/${yesterdayDate}.md`)?.content || '';
-      } else {
-        yesterdayChat = await this.fm.readFile(`chat/${yesterdayDate}.md`) || '';
-        yesterdayDiet = await this.fm.readFile(`diet/${yesterdayDate}.md`) || '';
-      }
-      const bodyMetrics = await this.fm.readFile('BODY_METRICS.md') || '';
-      const profile = await this.fm.readFile('PROFILE.md') || '';
-      const habits = activeHabitContext(await this.fm.readFile(LEARNED_HABITS_PATH), today);
-      const exercise = await this.fm.readFile('rules/exercise.md') || '';
-
-      // 周五/周末日期感知（v3.21.0）：周五附「周末轻计划」，周末语气放松、建议强度减半
-      let dayNote = '';
-      let wordLimit = 300;
-      try {
-        const dow = new Date(`${today}T00:00:00`).getDay();
-        if (dow === 5) {
-          wordLimit = 350;
-          dayNote = `
-今天是周五。在「今日建议」之后额外加一节：
-
-### 🌈 周末轻计划
-- [2 条轻松的周末小建议，贴合用户习惯（如散步、户外活动、一顿慢慢吃的饭），带期待感，不说教]`;
-        } else if (dow === 0 || dow === 6) {
-          dayNote = `
-今天是周末。语气比工作日更轻松随意，建议强度减半，不强调热量数字，主打放松与恢复。`;
-        }
-      } catch (_) { /* 日期解析失败按工作日处理 */ }
-
-      // 构建 LLM prompt
-      const prompt = `请根据以下数据，为用户生成一份简洁的「昨日总结」和「今日建议」。
-
-## 用户档案
-${profile}
-
-## 昨天日期
-${yesterdayDate}
-
-## 昨天对话摘要
-${yesterdayChat || '(昨天没有对话记录)'}
-
-## 昨天饮食记录
-${yesterdayDiet || '(昨天没有饮食记录)'}
-
-## 身体指标
-${bodyMetrics}
-
-## 运动情况
-${exercise}
-
-## 已学习的生活习惯
-${habits}
-
-## 输出要求
-请用以下格式输出（不要超过 ${wordLimit} 字）：
-
-### 📊 昨日总结
-- 饮食：[昨天吃了什么、总热量、蛋白质/碳水/脂肪概要、是否超标]
-- 运动：[昨天是否有运动]
-- 体重：[最新体重和变化趋势]
-- 亮点：[做得好的地方，用鼓励的语气]
-
-### 💡 今日建议
-- 饮食：[2-3 条具体建议，基于昨天的饮食情况；若昨日记录有「营养观察」缺口（如无奶制品/蔬果少），优先建议对应食物]
-- 运动：[1-2 条建议，考虑用户的运动能力和限制]
-- 提醒：[1 条温馨提醒，比如喝水、注意某事]${dayNote}
-
-语气要像朋友一样亲切自然，不要用说教的口吻。如果昨天没有数据，可以跳过昨日总结，直接给今日建议。`;
-
-      const result = await this.llm.chat(
-        [{ role: 'user', content: prompt }],
-        null,
-        { currentDate: today }
-      );
-
-      if (!canShow()) return;
-      const summaryContent = result?.content || fallback;
-      this.addMessage('assistant', summaryContent);
-
-      // 保存到历史
-      this.chatManager.history = [{
-        role: 'assistant',
-        content: summaryContent,
-        timestamp: Date.now()
-      }];
-      await this.chatManager.saveHistory();
-    } catch (e) {
-      console.error('[新一天总结] 生成失败:', e.message);
-      if (canShow()) this.addMessage('assistant', fallback);
+  async _refreshDailyAdvice({ online = navigator.onLine !== false, modelAvailable = true, force = false,
+    deadline = Infinity } = {}) {
+    if (!this.fm.db) return;
+    const date = this.chatManager.getEffectiveToday();
+    if (this._dailyAdviceRunning) {
+      if (this._dailyAdviceRunning !== date) this._renderDailyAdvice({ date, text: BASIC_ADVICE, source: 'local', reason: 'waiting' });
+      return;
     }
+    this._dailyAdviceRunning = date;
+    try {
+      const model = this._dailyAdviceLlm ??= USE_REAL_LLM ? new SparkLLM() : new MockLLM();
+      model._refreshConn?.();
+      const configured = modelAvailable && (!this._isNativeEnv() || !!model.apkMode);
+      const timeout = Math.min(60000, deadline - Date.now() - 5000);
+      const canGenerate = online && configured && timeout >= 5000;
+      const reason = !online ? 'offline' : !configured ? 'model-config' : timeout < 5000 ? 'budget' : 'waiting';
+      const render = advice => this._renderDailyAdvice(advice);
+      const result = await this.dailyAdvice.refresh(date, { reason, force, onUpdate: render,
+        generate: canGenerate ? () => this._generateDailyAdvice(date, model, timeout) : null });
+      render(result);
+    } catch (error) {
+      console.warn('[今日建议] 读取失败', error.name);
+      this._renderDailyAdvice({ date, text: BASIC_ADVICE, source: 'local', reason: 'storage' });
+    } finally {
+      this._dailyAdviceRunning = null;
+    }
+  }
+
+  _renderDailyAdvice(advice) {
+    const card = document.getElementById('dailyAdvice');
+    if (!card || advice.date !== this.chatManager.getEffectiveToday()) return;
+    if (card.dataset.date !== advice.date) {
+      card.dataset.date = advice.date;
+      card.open = true;
+    }
+    const content = document.getElementById('dailyAdviceContent');
+    if (content.dataset.text !== advice.text) {
+      content.dataset.text = advice.text;
+      content.innerHTML = this.formatMarkdown(advice.text);
+    }
+    const detail = advice.updating ? '正在生成 AI 建议'
+      : advice.source === 'ai' ? 'AI 建议已更新' : '基础建议 · ' + (settlementReasonText(advice.reason) || '待更新');
+    const status = document.getElementById('dailyAdviceStatus');
+    if (status.textContent !== detail) status.textContent = detail;
+    document.getElementById('retryDailyAdvice').hidden = advice.updating || advice.source === 'ai';
+    card.hidden = false;
+  }
+
+  _openDailyAdvice() {
+    this._closeHealthPage(false);
+    document.getElementById('dailyAdvice').open = true;
+    void this._refreshDailyAdvice();
+  }
+
+  async _generateDailyAdvice(date, model, timeout) {
+    const yesterday = moveDate(date, -1);
+    const [chat, diet, exercise, profile, habitArchive, exerciseRules] = await Promise.all([
+      'chat/' + yesterday + '.md', 'diet/' + yesterday + '.md', 'exercise/' + yesterday + '.md',
+      'PROFILE.md', LEARNED_HABITS_PATH, 'rules/exercise.md',
+    ].map(path => this.fm.readFile(path)));
+    const yesterdayHistory = this._rolloverYesterday?.date === yesterday ? this._rolloverYesterday.history || [] : [];
+    const history = dailyMessages(yesterdayHistory).slice(-8)
+      .map(message => (message.role === 'user' ? '用户：' : '轻伴：') + message.content.slice(0, 200)).join('\n');
+    const prompt = [
+      '为轻伴生成 ' + date + ' 的今日建议。用中文给出 2–3 条今天能做的小行动，加起来不超过 250 字。',
+      '可先用一句概括昨天已明确记录的情况。没有记录就省略回顾，别把计划、建议或推测当事实。考虑档案里的限制。',
+      '只写建议正文，用列表呈现行动。不要诊断、不要给药物或补剂剂量，不需要追问或调用工具。',
+      this._isWeekendDate(date) ? '今天是周末，可以提一项轻松的小计划。' : '',
+      '档案\n' + (profile?.slice(0, 1200) || ''),
+      '习惯\n' + activeHabitContext(habitArchive, date).slice(0, 1200),
+      '昨天对话或摘要\n' + (chat || history).slice(0, 1800),
+      '昨天饮食和运动\n' + (diet?.slice(0, 2000) || '') + '\n' + (exercise?.slice(0, 1200) || ''),
+      '运动约束\n' + (exerciseRules?.slice(0, 1200) || ''),
+    ].filter(Boolean).join('\n\n');
+    const result = await model.chat([{ role: 'user', content: prompt }], null, {
+      currentDate: date, requestTimeoutMs: timeout, maxOutputTokens: 4096, retries: 0,
+    });
+    return result?.content;
   }
 
   // ===== 主题切换 =====
@@ -3158,11 +3147,13 @@ ${habits}
     document.getElementById('backupSnapshotList').addEventListener('click', (e) => this._onSnapshotListClick(e));
 
     // 跨天结算状态条 + 步骤明细弹窗
-    document.getElementById('rolloverStrip').addEventListener('click', () => this._openRolloverDetail());
+    document.getElementById('rolloverStrip').addEventListener('click', () => this._openRolloverDetail({ yesterday: true }));
+    document.getElementById('retryDailyAdvice').addEventListener('click', () => void this._refreshDailyAdvice({ force: true }));
     document.getElementById('rolloverDetailList').addEventListener('click', e => {
       if (e.target.closest('[data-habit-trace]')) this._openHabitTrace();
-      if (e.target.closest('[data-rollover-retry-habits]') && !this._rolloverBgActive && this._rolloverPending) {
-        this._resumeRolloverPending(this._rolloverPending, { retryHabits: true });
+      const day = this._settlementDetailDay();
+      if (e.target.closest('[data-rollover-retry-habits]') && !this._rolloverBgActive && day) {
+        this._resumeRolloverPending(day, { retryHabits: true });
       }
     });
     document.getElementById('closeRollover').addEventListener('click', () => this._closeRolloverDetail());
@@ -4745,9 +4736,9 @@ ${habits}
       // 用户跳过引导 → 用默认档案，标记已引导
       await this.fm.markOnboarded();
       this.showWelcome();
-      return;
-    }
-    await this.performOnboarding(profile);
+    } else await this.performOnboarding(profile);
+    this._dailyAdviceReady = true;
+    void this._refreshDailyAdvice();
   }
 
   async performOnboarding(profile) {
@@ -5430,8 +5421,9 @@ updated: ${profile.startDate}
         this._openHealthPage('weekly');
       } else if (key === 'evening') {
         this._openHealthPage();
+      } else if (key === 'morning') {
+        this._openDailyAdvice();
       }
-      // morning / 其他 → 聊天页（App 默认视图），无额外路由
     };
 
     // record_metrics 结构化双写回调（阶段四 · 4.4）
@@ -7638,6 +7630,18 @@ ${dayLog || '（昨日无修行动态）'}
       banner.classList.add('notif-out');
       setTimeout(() => banner.remove(), 300);
     });
+
+    if (notif.reminderKey === 'morning') {
+      const view = document.createElement('button');
+      view.className = 'btn';
+      view.type = 'button';
+      view.textContent = '查看今日建议';
+      view.addEventListener('click', () => {
+        banner.remove();
+        this._openDailyAdvice();
+      });
+      banner.querySelector('.notif-body').appendChild(view);
+    }
 
     container.appendChild(banner);
 

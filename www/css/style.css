@@ -3345,17 +3345,23 @@ html, body {
   box-shadow: 2px 3px 0 rgba(160, 130, 70, .10);
 }
 
-/* ===== 跨天后台结算状态条（聊天区顶部细条） ===== */
+/* ===== 聊天页的昨日结算和今日建议 ===== */
+.rollover-strip[hidden], .daily-advice[hidden] { display: none; }
 .rollover-strip {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 12px;
+  width: 100%;
+  min-height: 38px;
+  padding: 6px 12px;
   background: var(--bg2);
+  border: 0;
   border-bottom: 1px solid var(--rule);
-  font-size: 11px;
-  line-height: 1.2;
+  font: inherit;
+  font-size: var(--type-label);
+  line-height: 1.3;
   color: var(--muted);
+  text-align: left;
   cursor: pointer;
   user-select: none;
   flex-shrink: 0;
@@ -3365,9 +3371,10 @@ html, body {
   height: 6px;
   border-radius: 50%;
   background: var(--accent3);
-  animation: rolloverPulse 1.2s ease-in-out infinite;
   flex-shrink: 0;
 }
+.rollover-strip.running .rollover-strip-dot { animation: rolloverPulse 1.2s ease-in-out infinite; }
+.rollover-strip-link { margin-inline-start: auto; flex-shrink: 0; color: var(--accent); }
 @keyframes rolloverPulse {
   0%, 100% { opacity: 0.35; transform: scale(0.85); }
   50% { opacity: 1; transform: scale(1.1); }
@@ -3388,6 +3395,32 @@ html, body {
   animation: none;
   opacity: 1;
 }
+.daily-advice {
+  flex-shrink: 0;
+  margin: 6px 12px 0;
+  border: 1px solid var(--rule);
+  border-radius: var(--card-radius);
+  background: var(--bg2);
+  color: var(--ink);
+}
+.daily-advice > summary {
+  min-height: 38px;
+  padding: 8px 12px;
+  cursor: pointer;
+  font-size: var(--type-label);
+}
+#dailyAdviceStatus { margin-inline-start: 8px; color: var(--muted); }
+.daily-advice-body {
+  max-height: min(26dvh, 210px);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  padding: 0 12px 8px;
+  font-size: var(--type-label);
+  line-height: 1.5;
+}
+.daily-advice-body :is(p, ul, ol, h3, h4) { margin-block: 4px; }
+.daily-advice-body :is(ul, ol) { padding-inline-start: 22px; }
+.daily-advice-body .btn { margin-block-start: 4px; }
 .rollover-detail-list {
   display: flex;
   flex-direction: column;

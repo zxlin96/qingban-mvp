@@ -176,6 +176,7 @@ export class NotificationManager {
         title: it.title || '',
         body: it.body || '',
         type: it.type || 'custom',
+        lastFiredDate: prev.find(item => item.key === it.key)?.lastFiredDate,
         updatedAt: new Date().toISOString()
       };
       next.push(entry);
@@ -266,7 +267,7 @@ export class NotificationManager {
         ? '周末早安，睡到自然醒也没关系'
         : this._pickVariant(['新的一天从一顿好早餐开始', '早上好，今天想怎么吃？先记下来吧', '新的一天，记录从第一餐开始'], seed));
     }
-    return `${parts.join('。')}。点开和我聊聊今天的计划吧`;
+    return `${parts.join('。')}。点开查看今日建议和昨日结算进度`;
   }
 
   // 打卡提醒（系统级定点 — 注册时按最近数据生成动态文案，打卡/撤销后当日重注册同步进度）
@@ -432,6 +433,7 @@ export class NotificationManager {
       // 点击通知聚焦窗口
       sysNotif.onclick = () => {
         window.focus();
+        if (notif.reminderKey === 'morning') this.onNotificationTap?.({ reminderKey: 'morning' });
         sysNotif.close();
       };
     } catch (e) {
@@ -489,7 +491,7 @@ export class NotificationManager {
       if (d.lastFiredDate === today) continue;
       d.lastFiredDate = today;
       await this.fm.writeFile(this.dailyKey, JSON.stringify(daily));
-      const notif = { id: `daily-${d.key}-${today}`, title: d.title, message: d.body, type: d.type };
+      const notif = { id: `daily-${d.key}-${today}`, title: d.title, message: d.body, type: d.type, reminderKey: d.key };
       if (this.onFire) {
         try { this.onFire(notif); } catch (_) {}
       }

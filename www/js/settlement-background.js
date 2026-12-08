@@ -22,6 +22,8 @@ async function runSettlement() {
       const url = model.apiFormat === 'anthropic' ? model.baseURL + '/v1/messages' : model._openaiChatUrl();
       modelAvailable = (await host.call('endpoint', { url })).allowed;
     }
+    app._adoptSettlementLedger(prepared.ledger);
+    await app._refreshDailyAdvice({ online, modelAvailable, deadline });
     return await app._runRolloverQueueInBackground({ source: 'android', deadline, canCallModel: online, modelAvailable });
   } catch (_) {
     return ready ? 'failed' : 'storage';
