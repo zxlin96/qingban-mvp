@@ -3350,21 +3350,38 @@ html, body {
 .rollover-strip {
   display: flex;
   align-items: center;
-  gap: 6px;
   width: 100%;
-  min-height: 38px;
-  padding: 6px 12px;
+  padding-inline: 12px;
   background: var(--bg2);
-  border: 0;
   border-bottom: 1px solid var(--rule);
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.rollover-strip-open, .notice-dismiss {
+  min-height: 40px;
+  padding-block: 5px;
+  border: 0;
+  background: transparent;
+  color: inherit;
   font: inherit;
   font-size: var(--type-label);
   line-height: 1.3;
-  color: var(--muted);
-  text-align: left;
   cursor: pointer;
-  user-select: none;
+}
+.rollover-strip-open {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-inline: 0 8px;
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+}
+.notice-dismiss {
+  padding-inline: 6px;
+  color: var(--muted);
   flex-shrink: 0;
+  white-space: nowrap;
 }
 .rollover-strip-dot {
   width: 6px;
@@ -3414,13 +3431,19 @@ html, body {
   max-height: min(26dvh, 210px);
   overflow-y: auto;
   overflow-wrap: anywhere;
-  padding: 0 12px 8px;
+  padding: 0 12px;
   font-size: var(--type-label);
   line-height: 1.5;
 }
 .daily-advice-body :is(p, ul, ol, h3, h4) { margin-block: 4px; }
 .daily-advice-body :is(ul, ol) { padding-inline-start: 22px; }
-.daily-advice-body .btn { margin-block-start: 4px; }
+.daily-advice-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 6px 3px 12px;
+}
+.daily-advice-actions .notice-dismiss { margin-inline-start: auto; }
 .rollover-detail-list {
   display: flex;
   flex-direction: column;

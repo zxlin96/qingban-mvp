@@ -3,7 +3,7 @@
 
 // ===== 版本号 =====
 // 每次发布修改版本号，App 启动时显示在顶栏，点击可查看 CHANGELOG
-const APP_VERSION = '3.42.3';
+const APP_VERSION = '3.42.4';
 const APP_VERSION_DATE = '2026-12-08';
 // 暴露版本到全局：启动诊断横幅据此判断新包是否真的加载到了最新代码
 window.__qbVersion = APP_VERSION;
@@ -25,8 +25,14 @@ const HABIT_PROGRESS_RETRIES = {
 // 晚间草稿预生成标记与候选摘要，正式日报在跨天后提交
 const DRAFT_KEY = '.meta/daily-draft.json';
 const THEME_UPGRADE_KEY = 'qingban-theme-upgrade-335';
+const DAILY_ADVICE_SEEN_KEY = 'qingban-seen-daily-advice';
+const SETTLEMENT_SEEN_KEY = 'qingban-seen-yesterday-settlement';
 
 const CHANGELOG = [
+  {
+    ver: '3.42.4', date: '2026-12-08',
+    items: ['今日建议和昨日结算可标记为已看过，并从「更多功能」重新查看']
+  },
   {
     ver: '3.42.3', date: '2026-12-08',
     items: [
@@ -1546,7 +1552,8 @@ export class App {
     } else {
       message = '昨日暂无结算记录';
     }
-    strip.hidden = false;
+    strip.dataset.notice = `${yesterday}:${day?.completedAt ? 'done' : 'pending'}`;
+    strip.hidden = localStorage.getItem(SETTLEMENT_SEEN_KEY) === strip.dataset.notice;
     strip.classList.toggle('done', !!day?.completedAt);
     strip.classList.toggle('error', !day?.completedAt && !running && !!day?.startedAt);
     strip.classList.toggle('running', !!running);
@@ -2398,10 +2405,10 @@ export class App {
     }
   }
 
-  async _viewLastSettlement() {
+  async _viewLastSettlement({ yesterday = false } = {}) {
     this._adoptSettlementLedger(await this.settlementStore.load());
     document.getElementById('settlementOverlay').style.display = 'none';
-    this._openRolloverDetail();
+    this._openRolloverDetail({ yesterday });
   }
 
   async _copySettlementDiagnostics() {
@@ -2790,12 +2797,15 @@ ${currentExercise}
     const status = document.getElementById('dailyAdviceStatus');
     if (status.textContent !== detail) status.textContent = detail;
     document.getElementById('retryDailyAdvice').hidden = advice.updating || advice.source === 'ai';
-    card.hidden = false;
+    card.hidden = localStorage.getItem(DAILY_ADVICE_SEEN_KEY) === advice.date && this._revealedAdviceDate !== advice.date;
   }
 
   _openDailyAdvice() {
     this._closeHealthPage(false);
-    document.getElementById('dailyAdvice').open = true;
+    const card = document.getElementById('dailyAdvice');
+    this._revealedAdviceDate = this.chatManager.getEffectiveToday();
+    if (card.dataset.date === this._revealedAdviceDate) card.hidden = false;
+    card.open = true;
     void this._refreshDailyAdvice();
   }
 
@@ -3147,7 +3157,29 @@ ${currentExercise}
     document.getElementById('backupSnapshotList').addEventListener('click', (e) => this._onSnapshotListClick(e));
 
     // 跨天结算状态条 + 步骤明细弹窗
-    document.getElementById('rolloverStrip').addEventListener('click', () => this._openRolloverDetail({ yesterday: true }));
+    const viewYesterdaySettlement = () => {
+      setMenuOpen(false);
+      void this._viewLastSettlement({ yesterday: true }).catch(() => this.showToast('暂时无法打开结算记录', '', 'error'));
+    };
+    document.getElementById('viewYesterdaySettlement').addEventListener('click', viewYesterdaySettlement);
+    document.getElementById('menuYesterdaySettlement').addEventListener('click', viewYesterdaySettlement);
+    document.getElementById('menuDailyAdvice').addEventListener('click', () => {
+      setMenuOpen(false);
+      this._openDailyAdvice();
+    });
+    document.getElementById('dismissSettlement').addEventListener('click', () => {
+      const strip = document.getElementById('rolloverStrip');
+      localStorage.setItem(SETTLEMENT_SEEN_KEY, strip.dataset.notice);
+      strip.hidden = true;
+      menuButton.focus();
+    });
+    document.getElementById('dismissDailyAdvice').addEventListener('click', () => {
+      const card = document.getElementById('dailyAdvice');
+      localStorage.setItem(DAILY_ADVICE_SEEN_KEY, card.dataset.date);
+      this._revealedAdviceDate = null;
+      card.hidden = true;
+      menuButton.focus();
+    });
     document.getElementById('retryDailyAdvice').addEventListener('click', () => void this._refreshDailyAdvice({ force: true }));
     document.getElementById('rolloverDetailList').addEventListener('click', e => {
       if (e.target.closest('[data-habit-trace]')) this._openHabitTrace();

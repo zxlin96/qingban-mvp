@@ -221,6 +221,8 @@ try {
     <div class="menu-dropdown" id="menuDropdown" style="display:none;">
       <button class="menu-item" id="menuHabit" type="button"><span class="icon-badge tone-apricot"><svg class="ico" aria-hidden="true"><use href="#icon-checkin"/></svg></span><span>打卡</span></button>
       <button class="menu-item" id="quickCultBtn" type="button"><span class="icon-badge tone-blue"><svg class="ico" aria-hidden="true"><use href="#icon-cult"/></svg></span><span>修仙</span></button>
+      <button type="button" class="menu-item" id="menuDailyAdvice"><svg class="ico" aria-hidden="true"><use href="#icon-sun"/></svg><span>今日建议</span></button>
+      <button type="button" class="menu-item" id="menuYesterdaySettlement"><svg class="ico" aria-hidden="true"><use href="#icon-calendar"/></svg><span>昨日结算</span></button>
       <button type="button" class="menu-item" id="menuTheme"><svg class="ico" style="width:16px;height:16px;"><use href="#icon-moon"/></svg><span>切换主题</span></button>
       <button type="button" class="menu-item" id="menuFont"><svg class="ico" style="width:16px;height:16px;"><use href="#icon-font"/></svg><span>字体大小</span></button>
       <button type="button" class="menu-item" id="menuToken"><svg class="ico" style="width:16px;height:16px;"><use href="#icon-chart"/></svg><span>Token 用量</span></button>
@@ -260,11 +262,14 @@ try {
 
   <!-- Center Panel: Chat -->
   <main class="chat-panel">
-    <button class="rollover-strip" id="rolloverStrip" type="button" hidden>
-      <span class="rollover-strip-dot" aria-hidden="true"></span>
-      <span id="rolloverStripText" role="status"></span>
-      <span class="rollover-strip-link">查看</span>
-    </button>
+    <div class="rollover-strip" id="rolloverStrip" hidden>
+      <button class="rollover-strip-open" id="viewYesterdaySettlement" type="button">
+        <span class="rollover-strip-dot" aria-hidden="true"></span>
+        <span id="rolloverStripText" role="status"></span>
+        <span class="rollover-strip-link">查看</span>
+      </button>
+      <button class="notice-dismiss" id="dismissSettlement" type="button" aria-label="昨日结算，已看过">看过了</button>
+    </div>
     <div class="token-bar" id="tokenBar" style="display:none;">
       <div class="token-bar-summary" id="tokenBarSummary" onclick="document.getElementById('tokenBar').classList.toggle('expanded')">
         <span class="token-bar-label">Token</span>
@@ -278,7 +283,10 @@ try {
       <summary><strong>今日建议</strong><span id="dailyAdviceStatus" role="status"></span></summary>
       <div class="daily-advice-body">
         <div id="dailyAdviceContent"></div>
+      </div>
+      <div class="daily-advice-actions">
         <button class="btn" id="retryDailyAdvice" type="button" hidden>更新 AI 建议</button>
+        <button class="notice-dismiss" id="dismissDailyAdvice" type="button" aria-label="今日建议，已看过">看过了</button>
       </div>
     </details>
     <div class="chat-messages" id="chatMessages">
